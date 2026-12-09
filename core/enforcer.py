@@ -60,7 +60,7 @@ class ExternalEnforcer:
             return
         acct = state.get("active_account") or {}
         primary = acct.get("primary") or {}
-        mode = str(acct.get("enforcement_mode", "remind"))
+        mode = str(acct.get("enforcement_mode", "interrupt"))
         status = str(primary.get("status", "normal"))
         is_sprint = bool(primary.get("is_sprint", False))
 
@@ -110,7 +110,7 @@ class ExternalEnforcer:
         aid = acct["id"]
         gname = primary.get("group_name", "")
         status = primary.get("status", "normal")
-        mode = str(acct.get("enforcement_mode", "remind"))
+        mode = str(acct.get("enforcement_mode", "interrupt"))
         now = time.time()
 
         cooldown = 240.0 if status in ("exhausted", "account_exhausted") else 900.0

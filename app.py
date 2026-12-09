@@ -488,7 +488,7 @@ class QuotaGuardApp:
                             if key in body:
                                 new_acct[key] = body[key]
                         if new_acct["enforcement_mode"] not in ("remind", "interrupt"):
-                            new_acct["enforcement_mode"] = "remind"
+                            new_acct["enforcement_mode"] = "interrupt"
                         if isinstance(body.get("provider_config"), dict):
                             new_acct["provider_config"].update(body["provider_config"])
 
@@ -539,7 +539,7 @@ class QuotaGuardApp:
                         st = app.get_enriched_state()
                         acct = st.get("active_account") or {}
                         primary = acct.get("primary") or {}
-                        mode = acct.get("enforcement_mode", "remind")
+                        mode = acct.get("enforcement_mode", "interrupt")
                         msg = (
                             f"当前本地可用 {primary.get('local_available_pct', 0):.1f}%（提醒模式正常）。"
                             if mode == "remind"
@@ -597,7 +597,7 @@ class QuotaGuardApp:
                                     for k, v in body.items():
                                         if k in editable:
                                             if k == "enforcement_mode" and v not in ("remind", "interrupt"):
-                                                v = "remind"
+                                                v = "interrupt"
                                             if k == "capacity_mode" and v not in ("auto", "manual"):
                                                 v = "auto"
                                             a[k] = v

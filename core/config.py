@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Antigravity 额度管家"
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
@@ -59,13 +59,13 @@ def make_default_account(
         # Core family fair-share parameters (ONLY applies to weekly quota; 5h is unrestricted)
         "member_count": 5,               # 1-6 people (default 5)
         "reserve_buffer_pct": 5.0,       # Buffer held outside equal split (e.g. 5%)
-        "sprint_hours": 36.0,            # Hours before weekly reset to lift personal cap
+        "sprint_hours": 48.0,            # Hours before weekly reset to lift personal cap (default 48h / 2 days)
         "warn_threshold_pct": 20.0,
         "capacity_mode": "auto",         # auto (physical lower-bound self-calibrating) | manual
         "weekly_capacity_usd": 480.0,    # Reference 100% weekly quota capacity ($480 Ultra / $180 Pro)
         "primary_group": "Gemini Models",
         # Exhaustion action: only "remind" (alert) or "interrupt" (targeted AI upstream cutoff)
-        "enforcement_mode": "remind",    # remind | interrupt
+        "enforcement_mode": "interrupt", # interrupt (default) | remind
         # Persisted per-group local ledger + multi-account cycle cache (preserves old account records on switch)
         "ledgers": {},
         "cycle_cache": {},
@@ -172,7 +172,7 @@ class ConfigStore:
                     if isinstance(acct, dict):
                         item = _deep_merge(tmpl, acct)
                         if item.get("enforcement_mode") not in ("remind", "interrupt"):
-                            item["enforcement_mode"] = "remind"
+                            item["enforcement_mode"] = "interrupt"
                         if item.get("capacity_mode") not in ("auto", "manual"):
                             item["capacity_mode"] = "auto"
                         if prev_schema < 4:

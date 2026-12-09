@@ -168,7 +168,7 @@ def evaluate_group_dual_source(
     """
     member_count = max(1, int(account.get("member_count", 5)))
     reserve_buffer_pct = max(0.0, min(60.0, float(account.get("reserve_buffer_pct", 5.0))))
-    sprint_hours = max(0.0, float(account.get("sprint_hours", 36.0)))
+    sprint_hours = max(0.0, float(account.get("sprint_hours", 48.0)))
     warn_threshold_pct = max(0.0, min(100.0, float(account.get("warn_threshold_pct", 20.0))))
     capacity_mode = str(account.get("capacity_mode", "auto"))
     configured_cap_usd = max(10.0, float(account.get("weekly_capacity_usd", 480.0)))
@@ -1108,12 +1108,12 @@ class QuotaEngine:
                     "provider_config": acct.get("provider_config") or {},
                     "member_count": acct.get("member_count", 5),
                     "reserve_buffer_pct": acct.get("reserve_buffer_pct", 5.0),
-                    "sprint_hours": acct.get("sprint_hours", 36.0),
+                    "sprint_hours": acct.get("sprint_hours", 48.0),
                     "warn_threshold_pct": acct.get("warn_threshold_pct", 20.0),
                     "capacity_mode": acct.get("capacity_mode", "auto"),
-                    "weekly_capacity_usd": acct.get("weekly_capacity_usd", 450.0),
+                    "weekly_capacity_usd": acct.get("weekly_capacity_usd", 480.0),
                     "primary_group": acct.get("primary_group", "Gemini Models"),
-                    "enforcement_mode": acct.get("enforcement_mode", "remind"),
+                    "enforcement_mode": acct.get("enforcement_mode", "interrupt"),
                     "cached_cycles_count": len(acct.get("cycle_cache") or {}),
                     "last_error": acct.get("last_error", ""),
                     "consecutive_errors": int(acct.get("consecutive_errors", 0)),
