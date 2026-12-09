@@ -1,0 +1,305 @@
+"""Incremental read-only scanner for Antigravity's native local `transcript_full.jsonl` logs.
+
+Antigravity Desktop / IDE / CLI natively record every model invocation's exact token counts
+(model, input_tokens, output_tokens, cache_read_tokens, created_at) to:
+  ~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/brain/<id>/.system_generated/logs/transcript_full.jsonl
+
+Per Antigravity's official quota description:
+  "Quota is consumed proportionally to the cost of the tokens."
+
+Reading these local logs directly (zero proxy, zero CC Switch dependency, zero Antigravity
+modification) gives us:
+  - 100% physical isolation of THIS PC's usage from other family members sharing the account
+  - Zero missed consumption even when Quota Guard was closed while using Antigravity
+  - Zero phantom drift from Google backend multi-shard cache oscillations
+  - Near-instant (<5s) local usage updates after every prompt without waiting for CLI polls
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Reference USD pricing per 1M tokens: (input, output, cache_read)
+# Matches public Gemini / Claude reference pricing used by CC Switch for Antigravity models.
+MODEL_PRICING_PER_M: list[tuple[str, tuple[float, float, float]]] = [
+    ("gemini-4-carbon", (4.0, 20.0, 0.20)),
+    ("gemini-4-argon", (4.0, 20.0, 0.20)),
+    ("gemini-4-neon", (3.0, 15.0, 0.15)),
+    ("gemini-4-hydrogen", (1.5, 7.5, 0.075)),
+    ("orchestrator-neon", (3.0, 15.0, 0.15)),
+    ("orchestrator-argon", (4.0, 20.0, 0.20)),
+    ("orchestrator", (4.0, 20.0, 0.20)),
+    ("gemini-3.5-flash-lite", (0.30, 2.50, 0.03)),
+    ("gemini-3.1-flash-lite", (0.25, 1.50, 0.025)),
+    ("gemini-3.8-flash", (0.75, 3.75, 0.075)),
+    ("gemini-3.7-flash", (0.75, 3.75, 0.075)),
+    ("gemini-3.6-flash", (0.75, 3.75, 0.075)),
+    ("gemini-3.5-flash", (1.50, 9.00, 0.15)),
+    ("gemini-3.1-pro", (2.0, 12.0, 0.20)),
+    ("gemini-3-pro", (2.0, 12.0, 0.20)),
+    ("gemini-3-flash", (0.50, 3.00, 0.05)),
+    ("gemini-2.5-pro", (0.75, 3.75, 0.075)),
+    ("gemini-2.5-flash-lite", (0.10, 0.40, 0.01)),
+    ("gemini-2.5-flash", (0.30, 2.50, 0.03)),
+    ("claude-opus-5", (5.0, 25.0, 0.50)),
+    ("claude-sonnet-5", (3.0, 15.0, 0.30)),
+    ("claude-opus-4", (5.0, 25.0, 0.50)),
+    ("claude-sonnet-4", (3.0, 15.0, 0.30)),
+    ("claude-haiku-4", (1.0, 5.0, 0.10)),
+    ("claude-3-5-sonnet", (3.0, 15.0, 0.30)),
+    ("claude-3-5-haiku", (0.80, 4.0, 0.08)),
+    ("gpt-5", (2.5, 10.0, 0.25)),
+    ("gpt-4", (2.5, 10.0, 0.25)),
+]
+
+GEMINI_GROUP = "Gemini Models"
+THIRD_PARTY_GROUP = "Claude and GPT models"
+
+
+def classify_model_group(model_name: str) -> str:
+    m = (model_name or "").strip().lower()
+    if any(k in m for k in ("claude", "gpt", "o1-", "o3-", "o4-")):
+        return THIRD_PARTY_GROUP
+    return GEMINI_GROUP
+
+
+def estimate_turn_cost_usd(
+    model_name: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    thinking_tokens: int = 0,
+) -> float:
+    m = (model_name or "").strip().lower()
+    rates = (3.0, 15.0, 0.30) if classify_model_group(m) == THIRD_PARTY_GROUP else (3.0, 15.0, 0.15)
+    for prefix, r in MODEL_PRICING_PER_M:
+        if prefix in m:
+            rates = r
+            break
+    in_r, out_r, cache_r = rates
+    eff_out = max(0, output_tokens) + max(0, thinking_tokens)
+    return (max(0, input_tokens) * in_r + eff_out * out_r + max(0, cache_read_tokens) * cache_r) / 1_000_000.0
+
+
+def _parse_ts(ts_str: str) -> float | None:
+    if not ts_str:
+        return None
+    s = ts_str.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+@dataclass(slots=True)
+class UsageEvent:
+    ts: float
+    group: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cost_usd: float
+
+
+@dataclass
+class _FileState:
+    mtime: float = 0.0
+    size: int = 0
+    offset: int = 0
+    seen_steps: set[int] | None = None
+    events: list[UsageEvent] | None = None
+
+
+class TranscriptLedger:
+    """Thread-safe incremental scanner over local Antigravity `transcript_full.jsonl` files."""
+
+    def __init__(self, user_home: Path | None = None) -> None:
+        self.user_home = user_home or Path.home()
+        self._lock = threading.RLock()
+        self._files: dict[str, _FileState] = {}
+        self._last_scan_ts: float = 0.0
+
+    def _discover_files(self) -> list[Path]:
+        gemini = self.user_home / ".gemini"
+        found: list[Path] = []
+        for sub in ("antigravity", "antigravity-ide", "antigravity-cli"):
+            brain = gemini / sub / "brain"
+            if not brain.exists():
+                continue
+            try:
+                for p in brain.glob("*/.system_generated/logs/transcript_full.jsonl"):
+                    found.append(p)
+            except OSError:
+                continue
+        return found
+
+    def scan_incremental(self, min_interval_sec: float = 0.0) -> int:
+        """Incrementally parse any newly appended lines across local transcript_full.jsonl files.
+
+        Returns number of newly parsed usage events.
+        """
+        now = time.time()
+        with self._lock:
+            if min_interval_sec > 0 and (now - self._last_scan_ts) < min_interval_sec:
+                return 0
+            self._last_scan_ts = now
+
+            new_count = 0
+            current_paths: set[str] = set()
+            for fp in self._discover_files():
+                key = str(fp)
+                current_paths.add(key)
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+
+                fstate = self._files.get(key)
+                if fstate is not None and fstate.size == st.st_size and abs(fstate.mtime - st.st_mtime) < 0.001:
+                    continue
+
+                if fstate is None or st.st_size < fstate.offset:
+                    fstate = _FileState(seen_steps=set(), events=[])
+                    self._files[key] = fstate
+
+                assert fstate.seen_steps is not None and fstate.events is not None
+                try:
+                    with fp.open("rb") as f:
+                        f.seek(fstate.offset)
+                        raw_chunk = f.read()
+                        new_offset = f.tell()
+                except OSError:
+                    continue
+
+                # Only consume complete newline-terminated lines so we never break on a half-written JSON line
+                last_nl = raw_chunk.rfind(b"\n")
+                if last_nl == -1:
+                    continue
+                complete_bytes = raw_chunk[: last_nl + 1]
+                fstate.offset = fstate.offset + len(complete_bytes)
+                fstate.mtime = st.st_mtime
+                fstate.size = st.st_size
+
+                for raw_line in complete_bytes.splitlines():
+                    if b'"input_tokens"' not in raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict) or "input_tokens" not in obj:
+                        continue
+                    step_idx = obj.get("step_index")
+                    if isinstance(step_idx, int):
+                        if step_idx in fstate.seen_steps:
+                            continue
+                        fstate.seen_steps.add(step_idx)
+
+                    ts = _parse_ts(str(obj.get("created_at") or ""))
+                    if ts is None:
+                        continue
+                    inp = int(obj.get("input_tokens") or 0)
+                    outp = int(obj.get("output_tokens") or 0)
+                    cache = int(obj.get("cache_read_tokens") or 0)
+                    thinking = int(obj.get("thinking_tokens") or 0)
+                    if inp <= 0 and outp <= 0 and cache <= 0 and thinking <= 0:
+                        continue
+                    model = str(obj.get("model") or "")
+                    grp = classify_model_group(model)
+                    usd = estimate_turn_cost_usd(model, inp, outp, cache, thinking)
+                    fstate.events.append(
+                        UsageEvent(
+                            ts=ts,
+                            group=grp,
+                            model=model,
+                            input_tokens=inp,
+                            output_tokens=outp + thinking,
+                            cache_read_tokens=cache,
+                            cost_usd=usd,
+                        )
+                    )
+                    new_count += 1
+
+            # Drop removed files from cache
+            for old_key in list(self._files.keys()):
+                if old_key not in current_paths:
+                    self._files.pop(old_key, None)
+
+            return new_count
+
+    def summarize(
+        self,
+        *,
+        group_name: str,
+        windows: list[tuple[float, float | None]],
+    ) -> dict[str, Any]:
+        """Aggregate local usage events for `group_name` falling inside any (start, end) window."""
+        if not windows:
+            return {
+                "cost_usd": 0.0,
+                "requests": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "last_event_ts": 0.0,
+            }
+
+        cost_usd = 0.0
+        requests = 0
+        inp_total = 0
+        out_total = 0
+        cache_total = 0
+        last_ts = 0.0
+
+        with self._lock:
+            for fstate in self._files.values():
+                if not fstate.events:
+                    continue
+                for ev in fstate.events:
+                    if ev.group != group_name:
+                        continue
+                    matched = False
+                    for w_start, w_end in windows:
+                        if ev.ts >= w_start and (w_end is None or ev.ts <= w_end):
+                            matched = True
+                            break
+                    if not matched:
+                        continue
+                    cost_usd += ev.cost_usd
+                    requests += 1
+                    inp_total += ev.input_tokens
+                    out_total += ev.output_tokens
+                    cache_total += ev.cache_read_tokens
+                    if ev.ts > last_ts:
+                        last_ts = ev.ts
+
+        return {
+            "cost_usd": round(cost_usd, 4),
+            "requests": requests,
+            "input_tokens": inp_total,
+            "output_tokens": out_total,
+            "cache_read_tokens": cache_total,
+            "last_event_ts": last_ts,
+        }
+
+    def latest_event_ts(self) -> float:
+        latest = 0.0
+        with self._lock:
+            for fstate in self._files.values():
+                if fstate.events:
+                    t = fstate.events[-1].ts
+                    if t > latest:
+                        latest = t
+        return latest

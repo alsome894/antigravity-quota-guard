@@ -1,0 +1,1117 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Antigravity 额度管家</title>
+<style>
+  /* Default: Crisp Light Theme (VS Code Light+ / CC Switch clean style) */
+  :root, html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6fa;
+    --surface: #ffffff;
+    --elevated: #f8fafc;
+    --hover: #eef2f7;
+    --input: #ffffff;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text: #0f172a;
+    --text-2: #475569;
+    --muted: #64748b;
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: rgba(79, 70, 229, 0.10);
+    --green: #059669;
+    --green-soft: rgba(5, 150, 105, 0.11);
+    --amber: #d97706;
+    --amber-soft: rgba(217, 119, 6, 0.12);
+    --purple: #9333ea;
+    --purple-soft: rgba(147, 51, 234, 0.12);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.11);
+    --sky: #0284c7;
+    --track: #e2e8f0;
+    --shadow: 0 2px 12px rgba(15, 23, 42, 0.06);
+  }
+
+  /* Dark Theme: VS Code Dark+ inspired inverted high-contrast palette */
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #18181b;
+    --surface: #222226;
+    --elevated: #2a2a30;
+    --hover: #34343c;
+    --input: #1b1b1f;
+    --border: #383842;
+    --border-strong: #4e4e5c;
+    --text: #f4f4f5;
+    --text-2: #c4c4cc;
+    --muted: #9898a6;
+    --accent: #818cf8;
+    --accent-hover: #6366f1;
+    --accent-soft: rgba(129, 140, 248, 0.18);
+    --green: #34d399;
+    --green-soft: rgba(52, 211, 153, 0.16);
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.16);
+    --purple: #c084fc;
+    --purple-soft: rgba(192, 132, 252, 0.18);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.18);
+    --sky: #38bdf8;
+    --track: #34343c;
+    --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    line-height: 1.45;
+  }
+  /* Guarantee NO browser-default black text ever leaks into buttons or inputs in dark mode */
+  button, input, select, textarea {
+    color: var(--text);
+    font-family: inherit;
+  }
+  option {
+    background: var(--surface);
+    color: var(--text);
+  }
+  .num { font-variant-numeric: tabular-nums; }
+  .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+
+  /* Topbar */
+  .topbar {
+    position: sticky; top: 0; z-index: 30;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 11px 20px;
+    background: color-mix(in srgb, var(--surface) 94%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo {
+    width: 32px; height: 32px; border-radius: 9px;
+    background: linear-gradient(135deg, #4f46e5, #9333ea);
+    display: grid; place-items: center;
+    box-shadow: 0 3px 10px rgba(79, 70, 229, 0.30);
+  }
+  .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; color: var(--text); }
+  .brand-sub { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-2); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
+  .dot.idle { background: var(--muted); box-shadow: none; }
+  .dot.blocked { background: var(--red); box-shadow: 0 0 0 3px var(--red-soft); }
+
+  .actions { display: flex; align-items: center; gap: 7px; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    border: 1px solid var(--border); background: var(--elevated); color: var(--text);
+    font-size: 12.5px; font-weight: 600; padding: 6px 11px; border-radius: 8px;
+    cursor: pointer; transition: all 0.14s; white-space: nowrap;
+  }
+  .btn:hover { background: var(--hover); border-color: var(--border-strong); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: transparent; color: #ffffff; }
+  .btn-primary:hover { background: var(--accent-hover); color: #ffffff; }
+  .btn-sm { padding: 3px 8px; font-size: 11.5px; border-radius: 6px; }
+  .btn-icon { width: 32px; height: 32px; padding: 0; font-size: 14px; }
+  .spin { animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* Main Container */
+  .wrap { max-width: 960px; margin: 0 auto; padding: 16px 20px 26px; }
+
+  /* Banners */
+  .banner {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 14px; border-radius: 10px; margin-bottom: 12px; font-size: 12.5px;
+    color: var(--text); border: 1px solid var(--border);
+  }
+  .banner-sprint { background: var(--purple-soft); border-color: color-mix(in srgb, var(--purple) 45%, transparent); }
+  .banner-warn { background: var(--amber-soft); border-color: color-mix(in srgb, var(--amber) 45%, transparent); }
+  .banner-err { background: var(--red-soft); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
+
+  /* Multi-Account Horizontal Strip */
+  .acct-strip { display: flex; gap: 9px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 12px; scrollbar-width: thin; }
+  .acct-card {
+    position: relative; min-width: 195px; max-width: 240px; flex-shrink: 0;
+    padding: 10px 12px; background: var(--surface); border: 1.5px solid var(--border);
+    border-radius: 12px; cursor: pointer; transition: all 0.15s; box-shadow: var(--shadow);
+  }
+  .acct-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+  .acct-card.active { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .acct-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; }
+  .acct-name-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .acct-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .acct-name { font-size: 13px; font-weight: 700; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .acct-del {
+    border: none; background: transparent; color: var(--muted); font-size: 14px;
+    line-height: 1; padding: 0 3px; border-radius: 4px; cursor: pointer;
+  }
+  .acct-del:hover { color: var(--red); background: var(--red-soft); }
+  .acct-bottom { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+  .acct-pct { font-size: 19px; font-weight: 800; letter-spacing: -0.02em; }
+  .acct-sub { font-size: 11px; color: var(--text-2); }
+  .acct-add {
+    min-width: 112px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2px; border-style: dashed; background: transparent; box-shadow: none; color: var(--text-2);
+  }
+  .acct-add:hover { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Main 2-Column Layout */
+  .grid { display: grid; grid-template-columns: 1.12fr 1fr; gap: 14px; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 15px; padding: 16px 18px; box-shadow: var(--shadow);
+  }
+  .card-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+  .card-title { font-size: 14.5px; font-weight: 700; color: var(--text); display: flex; align-items: center; gap: 7px; }
+  .card-sub { font-size: 12px; color: var(--text-2); }
+
+  .badge {
+    display: inline-flex; align-items: center; font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+  }
+  .b-normal { background: var(--green-soft); color: var(--green); }
+  .b-warning { background: var(--amber-soft); color: var(--amber); }
+  .b-sprint { background: var(--purple-soft); color: var(--purple); }
+  .b-exhausted, .b-account_exhausted { background: var(--red-soft); color: var(--red); }
+  .b-neutral { background: var(--elevated); color: var(--text-2); border: 1px solid var(--border); }
+
+  /* Ring Gauge */
+  .gauge-area { display: flex; flex-direction: column; align-items: center; padding: 4px 0 12px; }
+  .gauge-box { position: relative; width: 176px; height: 176px; }
+  .gauge-svg { transform: rotate(-90deg); width: 176px; height: 176px; }
+  .g-track { fill: none; stroke: var(--track); stroke-width: 13; }
+  .g-fill { fill: none; stroke: var(--green); stroke-width: 13; stroke-linecap: round; transition: stroke-dashoffset 0.5s ease, stroke 0.25s; }
+  .g-center { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .g-label { font-size: 11.5px; color: var(--text-2); font-weight: 600; }
+  .g-val { font-size: 34px; font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; margin: 2px 0; }
+  .g-sub { font-size: 11px; color: var(--muted); }
+
+  /* 3 Clean Stats */
+  .stats-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 12px; }
+  .stat-box { background: var(--elevated); border: 1px solid var(--border); border-radius: 10px; padding: 9px 10px; }
+  .stat-k { display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--text-2); margin-bottom: 3px; }
+  .stat-v { font-size: 16px; font-weight: 800; color: var(--text); letter-spacing: -0.02em; }
+  .stat-s { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+  .mini-bar { height: 5px; border-radius: 999px; background: var(--track); overflow: hidden; margin-top: 5px; }
+  .mini-bar > div { height: 100%; border-radius: 999px; transition: width 0.35s; }
+
+  /* Model Group Switcher */
+  .groups-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+  .grp-pill {
+    padding: 8px 10px; border-radius: 9px; background: var(--elevated); color: var(--text);
+    border: 1.5px solid var(--border); cursor: pointer; transition: all 0.14s;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px;
+  }
+  .grp-pill:hover { border-color: var(--border-strong); }
+  .grp-pill.sel { border-color: var(--accent); background: var(--accent-soft); }
+
+  /* Right Config Form */
+  .field { margin-bottom: 14px; }
+  .field-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+  .field-val { color: var(--text); font-weight: 700; }
+  .seg-row { display: flex; gap: 5px; }
+  .seg {
+    flex: 1; border: 1px solid var(--border); background: var(--elevated); color: var(--text-2);
+    font-size: 12.5px; font-weight: 700; padding: 7px 3px; border-radius: 8px; cursor: pointer; transition: all 0.14s; text-align: center;
+  }
+  .seg:hover { color: var(--text); border-color: var(--border-strong); background: var(--hover); }
+  .seg.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .row { display: flex; align-items: center; gap: 8px; }
+  input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .inp, select {
+    width: 100%; background: var(--input); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 7px 10px; font-size: 12.5px; outline: none;
+  }
+  .inp:focus, select:focus { border-color: var(--accent); }
+
+  /* Only 2 Exhaustion Actions: Remind / Gentle Interrupt */
+  .policy-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .policy {
+    border: 1.5px solid var(--border); background: var(--elevated); color: var(--text);
+    border-radius: 10px; padding: 10px 11px; cursor: pointer; text-align: left; transition: all 0.14s;
+  }
+  .policy:hover { border-color: var(--border-strong); background: var(--hover); }
+  .policy.active { border-color: var(--accent); background: var(--accent-soft); }
+  .policy-t { font-size: 12.5px; font-weight: 700; color: var(--text); margin-bottom: 3px; }
+  .policy-d { font-size: 11px; color: var(--text-2); line-height: 1.38; }
+
+  .gate-pill {
+    margin-top: 8px; padding: 7px 10px; border-radius: 8px;
+    background: var(--elevated); border: 1px solid var(--border);
+    font-size: 11.5px; color: var(--text-2); display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+
+  .cfg-footer {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
+    font-size: 11.5px; color: var(--muted);
+  }
+
+  /* Modals */
+  .backdrop {
+    position: fixed; inset: 0; z-index: 80;
+    background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(4px);
+    display: none; place-items: center; padding: 16px;
+  }
+  .backdrop.open { display: grid; }
+  .modal {
+    width: 100%; max-width: 480px; max-height: 88vh; overflow-y: auto;
+    background: var(--surface); color: var(--text); border: 1px solid var(--border-strong);
+    border-radius: 15px; padding: 18px 20px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.28);
+  }
+  .modal-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .modal-title { font-size: 15.5px; font-weight: 700; color: var(--text); }
+  .modal-foot { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 16px; }
+  .hint {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 9px;
+    padding: 9px 11px; font-size: 11.5px; color: var(--text-2); line-height: 1.55; margin-bottom: 12px;
+  }
+  .hint strong { color: var(--text); }
+  .toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 12.5px; color: var(--text); }
+  .toggle-sub { font-size: 11px; color: var(--text-2); }
+  .tog {
+    position: relative; width: 38px; height: 22px; background: var(--border-strong);
+    border-radius: 999px; cursor: pointer; flex-shrink: 0; transition: background 0.16s;
+  }
+  .tog.on { background: var(--accent); }
+  .tog::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
+    border-radius: 50%; background: #ffffff; transition: transform 0.16s;
+  }
+  .tog.on::after { transform: translateX(16px); }
+
+  /* Toast */
+  .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 99; display: flex; flex-direction: column; gap: 6px; }
+  .toast {
+    padding: 9px 13px; border-radius: 9px; background: var(--surface); color: var(--text);
+    border: 1px solid var(--border-strong); border-left: 4px solid var(--green);
+    font-size: 12.5px; font-weight: 600; box-shadow: var(--shadow);
+  }
+  .toast.err { border-left-color: var(--red); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2L3 7v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V7l-9-5z"/>
+        <path d="M9 12l2 2 4-4"/>
+      </svg>
+    </div>
+    <div>
+      <div class="brand-title">Antigravity 额度管家</div>
+      <div class="brand-sub">
+        <span id="liveDot" class="dot"></span>
+        <span id="liveText">正在同步...</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button class="btn" id="btnRefresh" title="立即刷新实时额度">
+      <svg id="refIc" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+      </svg>
+      <span>刷新</span>
+    </button>
+    <button class="btn btn-primary" id="btnLaunch" title="按官方方式启动 Antigravity（自动接入断流闸门）">▶ 启动 Antigravity</button>
+    <button class="btn" id="btnSettings" title="一键启动、代理与快捷方式设置">⚙ 设置</button>
+    <button class="btn btn-icon" id="btnTheme" title="切换浅色 / 深色主题">🌙</button>
+  </div>
+</header>
+
+<main class="wrap">
+  <div id="banners"></div>
+
+  <!-- Horizontal Multi-Account Strip -->
+  <div class="acct-strip" id="acctStrip"></div>
+
+  <!-- Clean Single-Screen 2-Column Workspace -->
+  <div class="grid">
+    <!-- Left: Core Quota Gauge Card -->
+    <section class="card">
+      <div class="card-hdr">
+        <div>
+          <div class="card-title">
+            <span id="heroName">家庭主账号</span>
+            <span id="heroBadge" class="badge b-neutral">同步中</span>
+          </div>
+          <div class="card-sub" id="heroFormula">等待拉取官方额度...</div>
+        </div>
+        <span class="badge b-neutral mono" id="syncTime">--:--:--</span>
+      </div>
+
+      <div class="gauge-area">
+        <div class="gauge-box">
+          <svg class="gauge-svg" viewBox="0 0 176 176">
+            <circle class="g-track" cx="88" cy="88" r="74" />
+            <circle class="g-fill" id="gaugeRing" cx="88" cy="88" r="74" stroke-dasharray="464.96" stroke-dashoffset="464.96" />
+          </svg>
+          <div class="g-center">
+            <div class="g-label" id="gLabel">本人周可用</div>
+            <div class="g-val num" id="gVal">--%</div>
+            <div class="g-sub num" id="gSub">--</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="stats-3">
+        <div class="stat-box">
+          <div class="stat-k">
+            <span>本人周已用</span>
+            <button class="btn btn-sm" id="btnOpenCal" style="padding:1px 6px;font-size:10.5px">校准</button>
+          </div>
+          <div class="stat-v num" id="stMyUsed">0.00%</div>
+          <div class="stat-s num" id="stMyCap">周配额 --%</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k"><span>账号周总剩</span></div>
+          <div class="stat-v num" id="stWeekly">--%</div>
+          <div class="stat-s" id="stWeeklyReset">刷新: --</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-k"><span>5h 窗口（不限制）</span></div>
+          <div class="stat-v num" id="st5h">--%</div>
+          <div class="mini-bar"><div id="bar5h" style="width:0%;background:var(--sky)"></div></div>
+          <div class="stat-s" id="st5hReset">--</div>
+        </div>
+      </div>
+
+      <div class="groups-row" id="groupsRow"></div>
+    </section>
+
+    <!-- Right: Concise Local Family Settings Card -->
+    <section class="card">
+      <div class="card-hdr">
+        <div>
+          <div class="card-title">本地平分设置（仅限制周额度）</div>
+          <div class="card-sub">家庭成员各自设置一致即可，5 小时窗口不做限制</div>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="field-hdr">
+          <span>共享人数 N（1–6 人）</span>
+          <span class="field-val num" id="lblN">5 人 · 每人 19.00%</span>
+        </div>
+        <div class="seg-row" id="segMembers">
+          <button class="seg" data-n="1">1人</button>
+          <button class="seg" data-n="2">2人</button>
+          <button class="seg" data-n="3">3人</button>
+          <button class="seg" data-n="4">4人</button>
+          <button class="seg" data-n="5">5人</button>
+          <button class="seg" data-n="6">6人</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="field-hdr">
+          <span>公共缓冲余量 B（余量之外均分）</span>
+          <span class="field-val num" id="lblBuf">5.0%</span>
+        </div>
+        <div class="row">
+          <input type="range" id="rngBuf" min="0" max="30" step="0.5" value="5" />
+          <input type="number" class="inp num" id="numBuf" min="0" max="50" step="0.5" value="5" style="width:74px" />
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="field-hdr">
+          <span>最后冲刺时间（周刷新前无视个人限制）</span>
+          <span class="field-val num" id="lblSprint">36 小时</span>
+        </div>
+        <div class="seg-row" id="segSprint" style="margin-bottom:7px">
+          <button class="seg" data-h="0">关闭</button>
+          <button class="seg" data-h="24">1天(24h)</button>
+          <button class="seg" data-h="36">1.5天</button>
+          <button class="seg" data-h="48">2天(48h)</button>
+        </div>
+        <div class="row">
+          <span style="font-size:12px;color:var(--text-2);white-space:nowrap">自定义小时:</span>
+          <input type="number" class="inp num" id="numSprint" min="0" max="168" step="1" value="36" style="width:80px" />
+          <span style="font-size:11.5px;color:var(--muted)" id="lblSprintEta">--</span>
+        </div>
+      </div>
+
+      <div class="field" style="margin-bottom:0">
+        <div class="field-hdr"><span>周额度耗尽时动作（纯外部执行，不关 Antigravity）</span></div>
+        <div class="policy-row" id="policyRow">
+          <button class="policy" data-mode="remind">
+            <div class="policy-t">🔔 提醒</div>
+            <div class="policy-d">系统托盘通知与提示音，不拦截请求</div>
+          </button>
+          <button class="policy" data-mode="interrupt">
+            <div class="policy-t">🛡️ 中断（停发上游包）</div>
+            <div class="policy-d">停止向上游发新请求，窗口保留可继续看输出</div>
+          </button>
+        </div>
+        <div class="gate-pill" id="gateStatusPill">
+          <span id="gateStatusText">本地代理闸门就绪</span>
+          <span class="badge b-neutral mono" id="gatePortBadge">--</span>
+        </div>
+      </div>
+
+      <div class="cfg-footer">
+        <span id="attrHint">自动区分他人消耗 · 周刷新自动重置</span>
+        <button class="btn btn-sm" id="btnTestAlert">测试提醒</button>
+      </div>
+    </section>
+  </div>
+</main>
+
+<!-- Settings Modal -->
+<div class="backdrop" id="settingsModal">
+  <div class="modal">
+    <div class="modal-hdr">
+      <div class="modal-title">⚙ 启动、代理与组合快捷方式</div>
+      <button class="btn btn-sm" onclick="closeModal('settingsModal')">关闭</button>
+    </div>
+
+    <div class="hint" id="loginCompatHint">
+      <strong>多登录方式兼容：</strong>自动读取当前官方 <code>agy</code> 登录态，同时兼容直接登录 Antigravity 与通过 CC Switch 切换账号（只读，绝不碰密钥）。
+    </div>
+
+    <div class="toggle-row">
+      <div>
+        <div style="font-weight:600">启动本程序时自动同时启动 Antigravity</div>
+        <div class="toggle-sub">默认开启：直接用本程序一键启动，避免漏算额度（若已运行不会重复拉起）</div>
+      </div>
+      <div class="tog" id="togAutoLaunch"></div>
+    </div>
+
+    <div class="toggle-row">
+      <div>
+        <div style="font-weight:600">通过本地代理闸门启动 Antigravity</div>
+        <div class="toggle-sub">支持「断流中断不关软件」：耗尽后只停发上游包，仍可查看已有输出</div>
+      </div>
+      <div class="tog" id="togUseGate"></div>
+    </div>
+
+    <div class="toggle-row">
+      <div>
+        <div style="font-weight:600">启动后静默最小化到系统托盘</div>
+        <div class="toggle-sub">作为替代快捷方式使用时后台静默守护</div>
+      </div>
+      <div class="tog" id="togStartMin"></div>
+    </div>
+
+    <div class="toggle-row">
+      <div>
+        <div style="font-weight:600">预警 / 耗尽时播放提示音</div>
+        <div class="toggle-sub">纯外部提示音</div>
+      </div>
+      <div class="tog" id="togSound"></div>
+    </div>
+
+    <div class="field" style="margin-top:10px">
+      <div class="field-hdr">
+        <span>账号 100% 周容量参考基准（等效美元 $）</span>
+        <span id="capSuggestWrap" style="display:none">
+          <button class="btn btn-sm" id="btnApplySuggestedCap" style="padding:1px 7px;font-size:11px">采用实测</button>
+        </span>
+      </div>
+      <div class="row">
+        <input type="number" class="inp num" id="setWeeklyCapUsd" min="10" max="5000" step="5" value="180" style="width:120px" />
+        <span style="font-size:11.5px;color:var(--text-2)">同套餐家庭成员填一致即可（默认 180，1人独享自动直读官方）</span>
+      </div>
+    </div>
+
+    <div class="field" style="margin-top:10px">
+      <div class="field-hdr"><span>上游代理模式（兼容 Clash Verge / CC Switch 代理）</span></div>
+      <select id="setProxyMode">
+        <option value="auto">自动检测（环境变量 → Clash Verge → CC Switch，超时自动重试）</option>
+        <option value="none">直连（不走上游代理）</option>
+        <option value="custom">自定义代理地址</option>
+      </select>
+    </div>
+    <div class="field" id="customProxyWrap" style="display:none">
+      <div class="field-hdr"><span>自定义代理 URL</span></div>
+      <input type="text" class="inp mono" id="setCustomProxy" placeholder="http://127.0.0.1:7897" />
+    </div>
+
+    <div class="field">
+      <div class="field-hdr"><span>Antigravity 官方启动路径（更新不失效）</span></div>
+      <input type="text" class="inp mono" id="setAgyExe" />
+    </div>
+    <div class="field">
+      <div class="field-hdr"><span>官方 agy.exe 路径</span></div>
+      <input type="text" class="inp mono" id="setAgyCli" />
+    </div>
+
+    <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+      <div class="field-hdr"><span>一键创建无黑框桌面快捷方式（不覆盖原官方快捷方式）</span></div>
+      <div class="row">
+        <input type="text" class="inp" id="setShortcutName" value="Antigravity (含额度管家).lnk" />
+        <button class="btn btn-primary" id="btnCreateShortcut">创建快捷方式</button>
+      </div>
+    </div>
+
+    <div class="modal-foot">
+      <span class="badge b-neutral mono" id="setEffProxy" style="margin-right:auto">上游代理: --</span>
+      <button class="btn btn-primary" id="btnSaveSettings">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<!-- Add Account Modal -->
+<div class="backdrop" id="addModal">
+  <div class="modal">
+    <div class="modal-hdr">
+      <div class="modal-title">添加监控账号</div>
+      <button class="btn btn-sm" onclick="closeModal('addModal')">关闭</button>
+    </div>
+    <div class="field">
+      <div class="field-hdr"><span>账号名称</span></div>
+      <input type="text" class="inp" id="addName" placeholder="例如：家庭2号 / 个人号" />
+    </div>
+    <div id="ccQuickFill" style="display:none;margin-bottom:12px">
+      <div style="font-size:11.5px;color:var(--text-2);margin-bottom:5px">检测到 CC Switch 中的账号（点击快速填入）：</div>
+      <div class="row" style="flex-wrap:wrap" id="ccQuickBtns"></div>
+    </div>
+    <div class="field">
+      <div class="field-hdr"><span>读取方式</span></div>
+      <select id="addProvider">
+        <option value="agy_default">直接登录 / CC Switch 当前激活账号（推荐）</option>
+        <option value="agy_profile">独立配置目录 agy（多账号并发实时轮询）</option>
+        <option value="snapshot_file">本地 JSON 快照文件</option>
+      </select>
+    </div>
+    <div class="field" id="addProfileWrap" style="display:none">
+      <div class="field-hdr"><span>独立 USERPROFILE 目录</span></div>
+      <input type="text" class="inp mono" id="addProfileDir" placeholder="例如：D:\AgyProfiles\Account2" />
+    </div>
+    <div class="field" id="addSnapWrap" style="display:none">
+      <div class="field-hdr"><span>快照文件路径</span></div>
+      <input type="text" class="inp mono" id="addSnapPath" placeholder="例如：D:\shared\quota.json" />
+    </div>
+    <div class="row" style="gap:10px;margin-bottom:12px">
+      <div style="flex:1">
+        <div class="field-hdr"><span>共享人数 (1-6)</span></div>
+        <input type="number" class="inp num" id="addMembers" min="1" max="6" value="5" />
+      </div>
+      <div style="flex:1">
+        <div class="field-hdr"><span>缓冲余量 (%)</span></div>
+        <input type="number" class="inp num" id="addBuffer" min="0" max="50" step="0.5" value="5" />
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModal('addModal')">取消</button>
+      <button class="btn btn-primary" id="btnConfirmAdd">确认添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- Calibrate Usage Modal -->
+<div class="backdrop" id="calModal">
+  <div class="modal" style="max-width:380px">
+    <div class="modal-hdr">
+      <div class="modal-title">校准本人本周已用</div>
+      <button class="btn btn-sm" onclick="closeModal('calModal')">关闭</button>
+    </div>
+    <div class="hint">
+      如果您在周中才开始使用本软件，或曾未开启本程序直接使用了 Antigravity，可在此校准您本周已消耗的<strong>账号总周额度百分比</strong>。
+    </div>
+    <div class="field">
+      <div class="field-hdr"><span>本人本周已用（占账号总周额度 %）</span></div>
+      <input type="number" class="inp num" id="calVal" min="0" max="100" step="0.1" value="0" />
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="btnResetZero" style="margin-right:auto;color:var(--red)">清零归 0</button>
+      <button class="btn" onclick="closeModal('calModal')">取消</button>
+      <button class="btn btn-primary" id="btnApplyCal">确定</button>
+    </div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+let selectedGroup = null;
+let debounceTimer = null;
+
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+}
+
+function toast(msg, isErr = false) {
+  const el = document.createElement("div");
+  el.className = "toast" + (isErr ? " err" : "");
+  el.textContent = msg;
+  $("toasts").appendChild(el);
+  setTimeout(() => el.remove(), 2800);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+window.openModal = (id) => $(id).classList.add("open");
+window.closeModal = (id) => $(id).classList.remove("open");
+
+function statusText(st) {
+  return { normal: "正常", warning: "预警", sprint: "🚀 冲刺", exhausted: "已耗尽", account_exhausted: "账号耗尽" }[st] || "同步中";
+}
+function statusColor(st) {
+  return { normal: "var(--green)", warning: "var(--amber)", sprint: "var(--purple)", exhausted: "var(--red)", account_exhausted: "var(--red)" }[st] || "var(--muted)";
+}
+function fmtTime(ts) {
+  return ts ? new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "--:--:--";
+}
+function getActive() {
+  return state ? (state.active_account || (state.accounts || [])[0] || null) : null;
+}
+function getGroup(acct) {
+  if (!acct || !acct.groups || !acct.groups.length) return null;
+  if (selectedGroup) {
+    const f = acct.groups.find((g) => g.group_name === selectedGroup);
+    if (f) return f;
+  }
+  return acct.primary || acct.groups[0];
+}
+
+function render() {
+  if (!state) return;
+  const acct = getActive();
+  const grp = getGroup(acct);
+  const gate = state.proxy_gate || {};
+
+  const theme = (state.ui && state.ui.theme) || "light";
+  document.documentElement.setAttribute("data-theme", theme);
+  $("btnTheme").textContent = theme === "dark" ? "☀️" : "🌙";
+  $("btnTheme").title = theme === "dark" ? "切换为浅色主题" : "切换为深色主题";
+
+  // Topbar live status
+  const act = state.activity;
+  const cc = state.ccswitch || {};
+  const ccTag = cc.current_agy_name ? ` · CC Switch: ${cc.current_agy_name}` : "";
+  if (gate.blocked) {
+    $("liveDot").className = "dot blocked";
+    $("liveText").textContent = "🛡️ 已断流拦截上游发包（窗口可继续看输出）";
+  } else if (state.polling) {
+    $("liveDot").className = "dot";
+    $("liveText").textContent = "正在同步官方额度...";
+  } else if (act && act.is_locally_active) {
+    $("liveDot").className = "dot";
+    $("liveText").textContent = "本机活跃 · 计入本人" + ccTag;
+  } else {
+    $("liveDot").className = "dot idle";
+    $("liveText").textContent = "后台监控中（静默保护）" + ccTag;
+  }
+
+  // Banners
+  const b = [];
+  if (gate.blocked) {
+    b.push(`<div class="banner banner-err"><span>🛡️ <strong>已触发温和中断：</strong>已停止向云端上游发包（已拦截 ${gate.blocked_requests || 0} 次连接），Antigravity 窗口仍保持打开可正常查看输出。切换账号、切回「提醒」或进入冲刺期后秒级恢复。</span></div>`);
+  }
+  if (state.switch_hint) {
+    b.push(`<div class="banner banner-warn"><span>🔄 ${esc(state.switch_hint)}</span></div>`);
+  }
+  if (acct && acct.last_error) {
+    const hasCache = !!grp;
+    if (hasCache && acct.consecutive_errors < 2) {
+      b.push(`<div class="banner banner-warn"><span>⏳ 上次同步波动（${esc(acct.last_error)}），当前展示最近一次有效额度，后台将自动重试。</span><button class="btn btn-sm" onclick="doRefresh()">重试</button></div>`);
+    } else {
+      b.push(`<div class="banner banner-err"><span>⚠️ 额度查询失败：${esc(acct.last_error)}</span><button class="btn btn-sm" onclick="doRefresh()">重试</button></div>`);
+    }
+  }
+  if (grp && grp.is_sprint) {
+    b.push(`<div class="banner banner-sprint"><span>🚀 <strong>最后冲刺期已开启</strong> — 个人周配额限制已自动解除，当前账号周剩余 <strong class="num">${grp.weekly_remaining_pct.toFixed(1)}%</strong>（距周刷新 ${esc(grp.weekly_reset_countdown)}）</span></div>`);
+  }
+  $("banners").innerHTML = b.join("");
+
+  // Multi-account strip
+  const accts = state.accounts || [];
+  const cards = accts.map((a) => {
+    const p = a.primary;
+    const pct = p ? `${p.local_available_pct.toFixed(1)}%` : "--%";
+    const st = p ? p.status : "neutral";
+    const sub = p ? `${a.member_count}人 · 周剩 ${p.weekly_remaining_pct.toFixed(1)}%` : `${a.member_count}人 · 待同步`;
+    const delBtn = accts.length > 1
+      ? `<button class="acct-del" title="删除此账号卡片" onclick="event.stopPropagation();delAcct('${a.id}','${esc(a.name)}')">×</button>`
+      : "";
+    return `
+      <div class="acct-card ${a.is_active ? "active" : ""}" onclick="activateAcct('${a.id}')">
+        <div class="acct-top">
+          <div class="acct-name-wrap">
+            <span class="acct-dot" style="background:${a.color || "#4f46e5"}"></span>
+            <span class="acct-name" title="${esc(a.name)}">${esc(a.name)}</span>
+          </div>
+          <div class="row" style="gap:4px">
+            <span class="badge b-${st}">${statusText(st)}</span>
+            ${delBtn}
+          </div>
+        </div>
+        <div class="acct-bottom">
+          <span class="acct-pct num" style="color:${statusColor(st)}">${pct}</span>
+          <span class="acct-sub num">${esc(sub)}</span>
+        </div>
+      </div>`;
+  });
+  cards.push(`<div class="acct-card acct-add" onclick="openAdd()"><span style="font-size:18px">+</span><span style="font-size:11.5px;font-weight:600">添加账号</span></div>`);
+  $("acctStrip").innerHTML = cards.join("");
+
+  // Hero card
+  if (acct) {
+    $("heroName").textContent = acct.name;
+    $("syncTime").textContent = fmtTime(acct.last_poll_ts);
+  }
+  if (acct && grp) {
+    const badge = $("heroBadge");
+    badge.className = `badge b-${grp.status}`;
+    badge.textContent = statusText(grp.status);
+    $("heroFormula").textContent = `${grp.group_name} · ${acct.member_count}人平分（留 ${acct.reserve_buffer_pct}% 余量）→ 每人周配额 ${grp.personal_cap_pct.toFixed(2)}%`;
+
+    const circ = 2 * Math.PI * 74;
+    const pct = Math.max(0, Math.min(100, grp.local_available_pct));
+    $("gaugeRing").style.strokeDashoffset = (circ * (1 - pct / 100)).toFixed(2);
+    $("gaugeRing").style.stroke = statusColor(grp.status);
+    $("gLabel").textContent = grp.is_sprint ? "🚀 冲刺可用" : "本人份额剩余";
+    $("gVal").textContent = `${pct.toFixed(1)}%`;
+    $("gVal").style.color = statusColor(grp.status);
+    $("gSub").textContent = grp.is_sprint
+      ? `原个人剩 ${grp.normal_local_pct.toFixed(1)}%`
+      : `折合账号 ${grp.effective_avail_account_pct.toFixed(2)}% / ${grp.personal_cap_pct.toFixed(1)}%`;
+
+    $("stMyUsed").textContent = `${grp.my_used_pct.toFixed(2)}%`;
+    const costNote = grp.local_requests > 0 ? ` · $${grp.local_cost_usd.toFixed(2)}` : "";
+    $("stMyCap").textContent = `周配额 ${grp.personal_cap_pct.toFixed(2)}%${costNote}`;
+    $("stWeekly").textContent = `${Math.round(grp.weekly_remaining_pct)}% (${grp.weekly_remaining_pct.toFixed(1)}%)`;
+    $("stWeeklyReset").textContent = `刷新: ${grp.weekly_reset_countdown}`;
+
+    const h5 = grp.five_h_remaining_pct;
+    $("st5h").textContent = h5 != null ? `${h5.toFixed(1)}%` : "--%";
+    $("bar5h").style.width = `${h5 != null ? h5 : 0}%`;
+    $("bar5h").style.background = "var(--sky)";
+    $("st5hReset").textContent = grp.five_h_reset_countdown ? `刷新: ${grp.five_h_reset_countdown}` : "未触发";
+
+    $("groupsRow").innerHTML = (acct.groups || []).map((g) => `
+      <div class="grp-pill ${g.group_name === grp.group_name ? "sel" : ""}" onclick="pickGroup('${esc(g.group_name)}')">
+        <span style="font-weight:700">${esc(g.group_name)}</span>
+        <span class="num" style="color:${statusColor(g.status)};font-weight:700">${g.local_available_pct.toFixed(1)}%</span>
+      </div>`).join("");
+
+    const reqNote = grp.local_requests > 0 ? `本机已记录 ${grp.local_requests} 次调用 · ` : "";
+    $("attrHint").textContent = `${reqNote}本地日志精准计本机 · 官方同步总余量`;
+  } else {
+    $("heroBadge").className = "badge b-neutral";
+    $("heroBadge").textContent = "待同步";
+    $("gVal").textContent = "--%";
+    $("groupsRow").innerHTML = "";
+  }
+
+  // Right config panel
+  if (acct) {
+    const n = Number(acct.member_count);
+    const buf = Number(acct.reserve_buffer_pct);
+    const cap = (100 - buf) / Math.max(1, n);
+    $("lblN").textContent = `${n} 人 · 每人 ${cap.toFixed(2)}%`;
+    document.querySelectorAll("#segMembers .seg").forEach((el) => el.classList.toggle("active", Number(el.dataset.n) === n));
+
+    $("lblBuf").textContent = `${buf.toFixed(1)}%`;
+    $("rngBuf").value = Math.min(30, buf);
+    if (document.activeElement !== $("numBuf")) $("numBuf").value = buf;
+
+    const sh = Number(acct.sprint_hours);
+    $("lblSprint").textContent = sh <= 0 ? "已关闭" : `${sh} 小时`;
+    document.querySelectorAll("#segSprint .seg").forEach((el) => el.classList.toggle("active", Number(el.dataset.h) === sh));
+    if (document.activeElement !== $("numSprint")) $("numSprint").value = sh;
+    $("lblSprintEta").textContent = grp && grp.is_sprint
+      ? "🚀 冲刺中"
+      : (grp && grp.sprint_starts_in ? `距开启: ${grp.sprint_starts_in}` : "");
+
+    const emode = acct.enforcement_mode === "interrupt" ? "interrupt" : "remind";
+    document.querySelectorAll("#policyRow .policy").forEach((el) => {
+      el.classList.toggle("active", el.dataset.mode === emode);
+    });
+
+    // Gate status display
+    const pill = $("gateStatusPill");
+    if (emode === "interrupt") {
+      pill.style.display = "flex";
+      $("gatePortBadge").textContent = gate.port ? `127.0.0.1:${gate.port}` : "未启动";
+      if (gate.blocked) {
+        $("gateStatusText").textContent = "🛡️ 断流生效中：已停止向上游发包";
+      } else if (gate.antigravity_attached) {
+        $("gateStatusText").textContent = "✅ 已接入断流闸门（当前放行中）";
+      } else {
+        $("gateStatusText").textContent = "ℹ️ 下次由本程序启动 Antigravity 后自动接入断流";
+      }
+    } else {
+      pill.style.display = "none";
+    }
+  }
+}
+
+async function fetchState() {
+  try {
+    state = await api("/api/state");
+    render();
+  } catch (e) {
+    $("liveText").textContent = "本地服务未连接";
+  }
+}
+
+window.doRefresh = async () => {
+  $("btnRefresh").disabled = true;
+  $("refIc").classList.add("spin");
+  try {
+    state = await api("/api/refresh", { method: "POST", body: "{}" });
+    render();
+    toast("已刷新实时额度");
+  } catch (e) {
+    toast("刷新失败: " + e.message, true);
+  } finally {
+    $("btnRefresh").disabled = false;
+    $("refIc").classList.remove("spin");
+  }
+};
+
+async function patchAcct(patch, silent = false) {
+  const acct = getActive();
+  if (!acct) return;
+  try {
+    state = await api(`/api/accounts/${acct.id}`, { method: "PUT", body: JSON.stringify(patch) });
+    render();
+    if (!silent) toast("设置已生效");
+  } catch (e) { toast(e.message, true); }
+}
+
+function patchDebounced(patch) {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => patchAcct(patch, true), 240);
+}
+
+window.activateAcct = async (id) => {
+  selectedGroup = null;
+  try {
+    state = await api(`/api/accounts/${id}/activate`, { method: "POST", body: "{}" });
+    render();
+  } catch (e) { toast(e.message, true); }
+};
+
+window.pickGroup = (g) => { selectedGroup = g; render(); };
+
+window.delAcct = async (id, name) => {
+  if (!confirm(`删除账号卡片「${name}」？（不影响 Antigravity 账号本身）`)) return;
+  try {
+    state = await api(`/api/accounts/${id}`, { method: "DELETE" });
+    render();
+    toast("已删除账号卡片");
+  } catch (e) { toast(e.message, true); }
+};
+
+window.openAdd = () => {
+  $("addName").value = "";
+  const cc = (state && state.ccswitch) || {};
+  const list = cc.agy_providers || [];
+  if (list.length) {
+    $("ccQuickFill").style.display = "block";
+    $("ccQuickBtns").innerHTML = list.map((p) =>
+      `<button class="btn btn-sm" onclick="document.getElementById('addName').value='${esc(p.name)}'">${esc(p.name)}${p.is_current ? " (当前)" : ""}</button>`
+    ).join("");
+  } else {
+    $("ccQuickFill").style.display = "none";
+  }
+  openModal("addModal");
+};
+
+// Bindings
+$("btnRefresh").onclick = () => doRefresh();
+$("btnLaunch").onclick = async () => {
+  try {
+    const r = await api("/api/launch-antigravity", { method: "POST", body: "{}" });
+    if (r.ok) {
+      toast(`已启动 ${(r.launched || []).join(" + ")}${r.routed_via_gate ? "（已接入断流闸门）" : ""}`);
+      fetchState();
+    } else toast((r.errors || [r.error]).join("; "), true);
+  } catch (e) { toast(e.message, true); }
+};
+$("btnTheme").onclick = async () => {
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  $("btnTheme").textContent = next === "dark" ? "☀️" : "🌙";
+  try { state = await api("/api/settings", { method: "PUT", body: JSON.stringify({ ui: { theme: next } }) }); } catch (e) {}
+};
+
+$("btnSettings").onclick = () => {
+  if (!state) return;
+  const l = state.launcher || {}, p = state.proxy || {}, u = state.ui || {}, cc = state.ccswitch || {};
+  const acct = getActive();
+  const grp = getGroup(acct);
+  $("setWeeklyCapUsd").value = (acct && acct.weekly_capacity_usd) || 180;
+  if (grp && grp.suggested_capacity_usd) {
+    $("capSuggestWrap").style.display = "inline";
+    $("btnApplySuggestedCap").textContent = `采用实测 ~$${grp.suggested_capacity_usd}`;
+    $("btnApplySuggestedCap").dataset.val = grp.suggested_capacity_usd;
+  } else {
+    $("capSuggestWrap").style.display = "none";
+  }
+  $("togAutoLaunch").classList.toggle("on", l.auto_launch_antigravity !== false);
+  $("togUseGate").classList.toggle("on", l.use_proxy_gate !== false);
+  $("togStartMin").classList.toggle("on", !!u.start_minimized);
+  $("togSound").classList.toggle("on", u.sound_alert !== false);
+  $("setProxyMode").value = p.mode || "auto";
+  $("setCustomProxy").value = p.custom_url || "";
+  $("customProxyWrap").style.display = p.mode === "custom" ? "block" : "none";
+  $("setAgyExe").value = l.antigravity_exe || "";
+  $("setAgyCli").value = l.agy_path || "";
+  $("setEffProxy").textContent = `上游代理: ${state.proxy_effective || "直连"}`;
+  $("loginCompatHint").innerHTML =
+    `<strong>多登录方式兼容：</strong>直接调用官方 <code>agy</code> 接口，<strong>同时兼容直接登录与 CC Switch 切号</strong>` +
+    (cc.installed ? `（已检测到本机 CC Switch${cc.current_agy_name ? `，当前账号：${esc(cc.current_agy_name)}` : ""}）。` : "。");
+  openModal("settingsModal");
+};
+
+$("setProxyMode").onchange = (e) => { $("customProxyWrap").style.display = e.target.value === "custom" ? "block" : "none"; };
+["togAutoLaunch", "togUseGate", "togStartMin", "togSound"].forEach((id) => { $(id).onclick = () => $(id).classList.toggle("on"); });
+
+$("btnApplySuggestedCap").onclick = () => {
+  const v = Number($("btnApplySuggestedCap").dataset.val);
+  if (v >= 10) $("setWeeklyCapUsd").value = v;
+};
+
+$("btnSaveSettings").onclick = async () => {
+  try {
+    const acct = getActive();
+    const capUsd = Math.max(10, Math.min(5000, Number($("setWeeklyCapUsd").value) || 180));
+    if (acct) {
+      await api(`/api/accounts/${acct.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ weekly_capacity_usd: capUsd }),
+      });
+    }
+    state = await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        proxy: { mode: $("setProxyMode").value, custom_url: $("setCustomProxy").value.trim() },
+        launcher: {
+          antigravity_exe: $("setAgyExe").value.trim(),
+          agy_path: $("setAgyCli").value.trim(),
+          auto_launch_antigravity: $("togAutoLaunch").classList.contains("on"),
+          use_proxy_gate: $("togUseGate").classList.contains("on"),
+        },
+        ui: {
+          start_minimized: $("togStartMin").classList.contains("on"),
+          sound_alert: $("togSound").classList.contains("on"),
+        },
+      }),
+    });
+    render();
+    closeModal("settingsModal");
+    toast("设置已保存");
+  } catch (e) { toast(e.message, true); }
+};
+
+$("btnCreateShortcut").onclick = async () => {
+  try {
+    const r = await api("/api/create-shortcut", {
+      method: "POST",
+      body: JSON.stringify({ shortcut_name: $("setShortcutName").value.trim() || "Antigravity (含额度管家).lnk" }),
+    });
+    if (r.ok) toast("已在桌面创建无黑框快捷方式（未覆盖原快捷方式）");
+    else toast(r.error || "创建失败", true);
+  } catch (e) { toast(e.message, true); }
+};
+
+document.querySelectorAll("#segMembers .seg").forEach((b) => { b.onclick = () => patchAcct({ member_count: Number(b.dataset.n) }); });
+$("rngBuf").oninput = (e) => {
+  const v = Number(e.target.value);
+  $("numBuf").value = v;
+  $("lblBuf").textContent = `${v.toFixed(1)}%`;
+  patchDebounced({ reserve_buffer_pct: v });
+};
+$("numBuf").onchange = (e) => patchAcct({ reserve_buffer_pct: Math.max(0, Math.min(50, Number(e.target.value) || 0)) });
+
+document.querySelectorAll("#segSprint .seg").forEach((b) => { b.onclick = () => patchAcct({ sprint_hours: Number(b.dataset.h) }); });
+$("numSprint").onchange = (e) => patchAcct({ sprint_hours: Math.max(0, Math.min(168, Number(e.target.value) || 0)) });
+
+document.querySelectorAll("#policyRow .policy").forEach((b) => { b.onclick = () => patchAcct({ enforcement_mode: b.dataset.mode }); });
+
+$("btnTestAlert").onclick = async () => {
+  await api("/api/test-alert", { method: "POST", body: "{}" });
+  toast("已发送系统托盘测试通知");
+};
+
+// Calibrate modal
+$("btnOpenCal").onclick = () => {
+  const grp = getGroup(getActive());
+  $("calVal").value = grp ? grp.my_used_pct.toFixed(2) : "0";
+  openModal("calModal");
+};
+$("btnApplyCal").onclick = async () => {
+  const acct = getActive();
+  const grp = getGroup(acct);
+  if (!acct || !grp) return;
+  try {
+    state = await api(`/api/accounts/${acct.id}/calibrate`, {
+      method: "POST",
+      body: JSON.stringify({ group_name: grp.group_name, my_used_pct: Number($("calVal").value) || 0 }),
+    });
+    render();
+    closeModal("calModal");
+    toast("已校准本人本周已用");
+  } catch (e) { toast(e.message, true); }
+};
+$("btnResetZero").onclick = async () => {
+  const acct = getActive();
+  if (!acct) return;
+  state = await api(`/api/accounts/${acct.id}/reset-ledger`, { method: "POST", body: "{}" });
+  render();
+  closeModal("calModal");
+  toast("已清零本地计费");
+};
+
+// Add account modal
+$("addProvider").onchange = (e) => {
+  $("addProfileWrap").style.display = e.target.value === "agy_profile" ? "block" : "none";
+  $("addSnapWrap").style.display = e.target.value === "snapshot_file" ? "block" : "none";
+};
+$("btnConfirmAdd").onclick = async () => {
+  const name = $("addName").value.trim() || "共享账号";
+  const ptype = $("addProvider").value;
+  const colors = ["#0ea5e9", "#10b981", "#f59e0b", "#ec4899", "#8b5cf6"];
+  const color = colors[((state && state.accounts ? state.accounts.length : 1) - 1) % colors.length];
+  try {
+    const res = await api("/api/accounts", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        provider_type: ptype,
+        color,
+        member_count: Math.max(1, Math.min(6, Number($("addMembers").value) || 5)),
+        reserve_buffer_pct: Number($("addBuffer").value) || 5,
+        provider_config: {
+          env_userprofile: $("addProfileDir").value.trim(),
+          snapshot_path: $("addSnapPath").value.trim(),
+          ccswitch_name: name,
+        },
+      }),
+    });
+    state = res.state;
+    render();
+    closeModal("addModal");
+    toast(`已添加账号「${name}」`);
+  } catch (e) { toast(e.message, true); }
+};
+
+fetchState();
+setInterval(fetchState, 5000);
+</script>
+</body>
+</html>
