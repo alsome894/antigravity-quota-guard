@@ -19,13 +19,14 @@ from pathlib import Path
 from typing import Any
 
 MODEL_PRICING_PER_M: list[tuple[str, tuple[float, float, float]]] = [
-    ("gemini-4-carbon", (4.0, 20.0, 0.20)),
-    ("gemini-4-argon", (4.0, 20.0, 0.20)),
-    ("gemini-4-neon", (3.0, 15.0, 0.15)),
-    ("gemini-4-hydrogen", (1.5, 7.5, 0.075)),
-    ("orchestrator-neon", (3.0, 15.0, 0.15)),
-    ("orchestrator-argon", (4.0, 20.0, 0.20)),
-    ("orchestrator", (4.0, 20.0, 0.20)),
+    # Empirically calibrated against Google Antigravity weekly & 5h quota buckets
+    ("gemini-4-carbon", (2.0, 12.0, 0.10)),
+    ("gemini-4-argon", (2.0, 12.0, 0.10)),
+    ("gemini-4-neon", (1.5, 9.0, 0.075)),
+    ("gemini-4-hydrogen", (0.75, 4.5, 0.0375)),
+    ("orchestrator-neon", (1.5, 9.0, 0.075)),
+    ("orchestrator-argon", (2.0, 12.0, 0.10)),
+    ("orchestrator", (2.0, 12.0, 0.10)),
     ("gemini-3.5-flash-lite", (0.30, 2.50, 0.03)),
     ("gemini-3.1-flash-lite", (0.25, 1.50, 0.025)),
     ("gemini-3.8-flash", (0.75, 3.75, 0.075)),

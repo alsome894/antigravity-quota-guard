@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Antigravity 额度管家"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
@@ -62,7 +62,7 @@ def make_default_account(
         "sprint_hours": 36.0,            # Hours before weekly reset to lift personal cap
         "warn_threshold_pct": 20.0,
         "capacity_mode": "auto",         # auto (physical lower-bound self-calibrating) | manual
-        "weekly_capacity_usd": 450.0,    # Reference 100% weekly quota capacity ($450 Ultra / $180 Pro)
+        "weekly_capacity_usd": 480.0,    # Reference 100% weekly quota capacity ($480 Ultra / $180 Pro)
         "primary_group": "Gemini Models",
         # Exhaustion action: only "remind" (alert) or "interrupt" (targeted AI upstream cutoff)
         "enforcement_mode": "remind",    # remind | interrupt
@@ -78,7 +78,7 @@ def make_default_account(
 
 def default_config() -> dict[str, Any]:
     return {
-        "schema_version": 5,
+        "schema_version": 6,
         "ui": {
             "theme": "light",            # Default Light theme; VS Code Dark+ inverted dark mode
             "port": 18765,
@@ -155,9 +155,9 @@ class ConfigStore:
                 return defaults
             prev_schema = int(raw.get("schema_version", 1))
             cfg = _deep_merge(defaults, raw)
-            # Migrate older schemas (<5) cleanly to v2.1 Hybrid Auto-Calibrating Engine
-            if prev_schema < 5:
-                cfg["schema_version"] = 5
+            # Migrate older schemas (<6) cleanly to v2.2.1 calibrated engine
+            if prev_schema < 6:
+                cfg["schema_version"] = 6
                 if prev_schema < 3:
                     cfg["ui"]["theme"] = "light"
                     cfg["launcher"]["auto_launch_antigravity"] = True
@@ -179,12 +179,10 @@ class ConfigStore:
                             item["ledgers"] = {}
                         elif isinstance(acct.get("ledgers"), dict):
                             item["ledgers"] = copy.deepcopy(acct["ledgers"])
-                        if prev_schema < 5:
-                            if float(item.get("weekly_capacity_usd", 180.0)) == 180.0:
-                                # Upgrade legacy underestimated $180 prior to balanced $450 auto prior
-                                item["weekly_capacity_usd"] = 450.0
-                                item["capacity_mode"] = "auto"
-                            # Force clean calibration re-anchor on first fresh v2.1 official poll
+                        if prev_schema < 6:
+                            if item.get("capacity_mode") == "auto" and float(item.get("weekly_capacity_usd", 480.0)) in (180.0, 450.0):
+                                item["weekly_capacity_usd"] = 480.0
+                            # Force clean calibration re-anchor on first fresh poll after pricing calibration
                             for led in (item.get("ledgers") or {}).values():
                                 if isinstance(led, dict):
                                     led["cal_anchor_synced"] = False
@@ -194,7 +192,7 @@ class ConfigStore:
                         item["last_snapshot"] = copy.deepcopy(acct.get("last_snapshot"))
                         normalized.append(item)
                 cfg["accounts"] = normalized
-            if prev_schema < 5:
+            if prev_schema < 6:
                 self._write_json_atomic(self.config_path, cfg)
             return cfg
         except Exception:

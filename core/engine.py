@@ -42,7 +42,7 @@ from .transcript_ledger import TranscriptLedger
 
 WEEK_SECONDS = 7 * 86400.0
 CACHE_RETENTION_SECONDS = 14 * 86400.0
-SHARD_TOLERANCE_PCT = 1.8  # Absorbs Google's ~0.6% shard jitter + ~1.0% in-flight pre-reservation
+SHARD_TOLERANCE_PCT = 1.2  # Absorbs Google's ~±0.6% dual-shard bounce under 3-sample median smoothing
 
 
 def parse_iso_utc(ts_str: str) -> float | None:
@@ -171,7 +171,7 @@ def evaluate_group_dual_source(
     sprint_hours = max(0.0, float(account.get("sprint_hours", 36.0)))
     warn_threshold_pct = max(0.0, min(100.0, float(account.get("warn_threshold_pct", 20.0))))
     capacity_mode = str(account.get("capacity_mode", "auto"))
-    configured_cap_usd = max(10.0, float(account.get("weekly_capacity_usd", 450.0)))
+    configured_cap_usd = max(10.0, float(account.get("weekly_capacity_usd", 480.0)))
 
     group_name = str(group_dict.get("name", ""))
     buckets = group_dict.get("buckets") or []
@@ -195,21 +195,24 @@ def evaluate_group_dual_source(
 
     if is_new_ledger:
         windows: list[list[float | None]] = []
+        started_mid_cycle = False
         if cycle_start_ts is not None:
-            start_anchor = cycle_start_ts
-            if transcript_ledger is not None:
-                full_sum = transcript_ledger.summarize(
-                    group_name=group_name,
-                    windows=[(cycle_start_ts, weekly_reset_ts)],
-                )
-                implied_pct = (full_sum["cost_usd"] / configured_cap_usd) * 100.0
-                if implied_pct > official_used_pct + 2.5:
-                    start_anchor = now_ts
+            # Only backfill from cycle_start_ts on a brand-new untouched week (official_used < 0.5%).
+            # If the account ALREADY has usage on first install (e.g. other family members already
+            # used 5%, or this PC previously logged into a different account earlier in the week),
+            # start cleanly from now_ts so pre-install / other-account logs NEVER get misattributed
+            # as this user's usage on this shared account!
+            if official_used_pct < 0.5:
+                start_anchor = cycle_start_ts
+            else:
+                start_anchor = now_ts
+                started_mid_cycle = True
             windows = [[start_anchor, None if is_active_account else now_ts]]
 
         new_ledger: dict[str, Any] = {
             "cycle_reset_time": weekly_reset_str,
             "cycle_start_ts": cycle_start_ts,
+            "started_mid_cycle": started_mid_cycle,
             "tracking_windows": windows,
             "calibration_offset_pct": 0.0,
             "cal_anchor_official_rem": round(weekly_rem_pct, 4),
@@ -423,6 +426,7 @@ def evaluate_group_dual_source(
         "status": status,
         "is_sprint": is_sprint,
         "is_paused_cached": not is_active_account,
+        "started_mid_cycle": bool(new_ledger.get("started_mid_cycle", False)),
         "local_available_pct": round(local_available_pct, 2),
         "normal_local_pct": round(normal_local_pct, 2),
         "effective_avail_account_pct": round(effective_avail_account_pct, 3),
@@ -699,7 +703,7 @@ class QuotaEngine:
                 # Brand-new account switched into mid-session: seed tracking_windows at now_ts
                 # so earlier transcript_full.jsonl entries from the previous account NEVER leak in!
                 fresh_ledgers: dict[str, Any] = {}
-                configured_cap = max(10.0, float(polled_acct.get("weekly_capacity_usd", 450.0)))
+                configured_cap = max(10.0, float(polled_acct.get("weekly_capacity_usd", 480.0)))
                 for g in snap_dict.get("groups") or []:
                     gname = str(g.get("name", ""))
                     wb = next((b for b in (g.get("buckets") or []) if b.get("window") == "weekly"), None)

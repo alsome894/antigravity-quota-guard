@@ -95,7 +95,7 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
     def test_transcript_ledger_incremental_and_retention(self) -> None:
         self.assertEqual(classify_model_group("gemini-4-neon-xhigh"), GEMINI_GROUP)
         self.assertEqual(classify_model_group("claude-opus-5-5-high"), THIRD_PARTY_GROUP)
-        self.assertAlmostEqual(estimate_turn_cost_usd("gemini-4-neon-xhigh", 1_000_000, 0, 0), 3.0, places=4)
+        self.assertAlmostEqual(estimate_turn_cost_usd("gemini-4-neon-xhigh", 1_000_000, 0, 0), 1.5, places=4)
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -114,7 +114,54 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             self.assertEqual(tl.scan_incremental(now_ts=now_ts), 1)
             s = tl.summarize(group_name=GEMINI_GROUP, windows=[(0.0, None)])
             self.assertEqual(s["requests"], 1)
-            self.assertAlmostEqual(s["cost_usd"], 3.0, places=3)
+            self.assertAlmostEqual(s["cost_usd"], 1.5, places=3)
+
+    def test_first_install_mid_cycle_does_not_swallow_others_initial_usage(self) -> None:
+        """Reproduces real shared-group install: others already used 5% & PC has prior logs -> MUST NOT charge prior logs to user!"""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tl = TranscriptLedger(user_home=home)
+            t_install = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+
+            # Earlier in the week (before install / on another account), this PC logged $15.0 (10M neon input)
+            _write_transcript_lines(
+                home, "conv-pre-install",
+                [{"step_index": 1, "created_at": "2026-12-09T02:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 10_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
+            )
+            tl.scan_incremental(now_ts=t_install)
+
+            acct = make_default_account()  # N=5, B=5%, cap=$480 auto
+            grp_init = {
+                "name": GEMINI_GROUP,
+                "buckets": [{"window": "weekly", "remaining_pct": 95.0, "reset_time": "2026-12-15T12:15:17Z"}],
+            }
+            led, m1, _ = evaluate_group_dual_source(
+                account=acct, group_dict=grp_init, ledger=None, transcript_ledger=tl,
+                is_active_account=True, now_ts=t_install, record_official_sample=True,
+            )
+            self.assertTrue(m1["started_mid_cycle"])
+            self.assertAlmostEqual(m1["my_used_pct"], 0.0, places=2)
+            self.assertAlmostEqual(m1["others_used_pct"], 5.0, places=2)
+
+            # After install: user spends $9.6 (= 2.0% of $480), while other family members ALSO spend 3.0%
+            # Official drops 95.0% -> 90.0% (total used = 10.0%: 2.0% me + 8.0% others)
+            _write_transcript_lines(
+                home, "conv-after-install",
+                [{"step_index": 1, "created_at": "2026-12-09T11:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 6_400_000, "output_tokens": 0, "cache_read_tokens": 0}],
+            )
+            tl.scan_incremental(now_ts=t_install + 3600)
+            grp_later = {
+                "name": GEMINI_GROUP,
+                "buckets": [{"window": "weekly", "remaining_pct": 90.0, "reset_time": "2026-12-15T12:15:17Z"}],
+            }
+            led, m2, _ = evaluate_group_dual_source(
+                account=acct, group_dict=grp_later, ledger=led, transcript_ledger=tl,
+                is_active_account=True, now_ts=t_install + 3600, record_official_sample=True,
+            )
+            self.assertAlmostEqual(m2["my_used_pct"], 2.0, places=2)
+            self.assertAlmostEqual(m2["others_used_pct"], 8.0, places=2)
+            self.assertAlmostEqual(m2["weekly_remaining_pct"], 90.0, places=2)
+            self.assertAlmostEqual(m2["effective_capacity_usd"], 480.0, places=1)
 
     def test_physical_conservation_auto_calibration_fixes_underestimated_capacity(self) -> None:
         """Reproduces today's real scenario: $180 initial prior, user spends $22.5 while official only drops 4.8%."""
@@ -142,12 +189,12 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             )
             self.assertAlmostEqual(m["effective_capacity_usd"], 180.0)
 
-            # User spends $22.50 locally, while official only drops 94.8% -> 90.0% (-4.8%)
+            # User spends $22.50 locally (15M neon input @ $1.50/M), while official only drops 94.8% -> 90.0% (-4.8%)
             _write_transcript_lines(
                 home,
                 "conv-real",
                 [
-                    {"step_index": 1, "created_at": "2026-12-09T06:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 7_500_000, "output_tokens": 0, "cache_read_tokens": 0},
+                    {"step_index": 1, "created_at": "2026-12-09T06:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 15_000_000, "output_tokens": 0, "cache_read_tokens": 0},
                 ],
             )
             tl.scan_incremental(now_ts=t0 + 7200)
@@ -166,11 +213,11 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                     is_active_account=True, now_ts=t0 + 7200, record_official_sample=True,
                 )
 
-            # With SHARD_TOLERANCE_PCT=1.8%, proven lower bound raises $180 -> ~$340–$370 (safely below real ~$470)
-            self.assertGreaterEqual(m["effective_capacity_usd"], 340.0)
-            self.assertLessEqual(m["effective_capacity_usd"], 470.0)
-            # So my_used_pct is ~6.1%–6.6% instead of bogus 12.5%!
-            self.assertLessEqual(m["my_used_pct"], 6.8)
+            # With SHARD_TOLERANCE_PCT=1.2%, proven lower bound raises $180 -> ~$375–$410 (safely below real ~$480)
+            self.assertGreaterEqual(m["effective_capacity_usd"], 370.0)
+            self.assertLessEqual(m["effective_capacity_usd"], 480.0)
+            # So my_used_pct is ~5.5%–6.1% instead of bogus 12.5%!
+            self.assertLessEqual(m["my_used_pct"], 6.2)
 
     def test_legacy_migrated_ledger_resyncs_anchor_without_spiking(self) -> None:
         """Migrating a v2.0 ledger with historical local spend + stale anchor must resync instead of spiking capacity."""
@@ -180,14 +227,14 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             t0 = datetime(2026, 12, 9, 4, 0, 0, tzinfo=timezone.utc).timestamp()
             _write_transcript_lines(
                 home, "conv-old",
-                [{"step_index": 1, "created_at": "2026-12-09T05:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 5_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
+                [{"step_index": 1, "created_at": "2026-12-09T05:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 10_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
             )
             tl.scan_incremental(now_ts=t0 + 7200)
 
             acct = make_default_account()
             acct["member_count"] = 5
             acct["capacity_mode"] = "auto"
-            acct["weekly_capacity_usd"] = 450.0
+            acct["weekly_capacity_usd"] = 480.0
             legacy_ledger = {
                 "cycle_reset_time": "2026-12-15T12:15:17Z",
                 "cycle_start_ts": t0 - 86400,
@@ -195,7 +242,7 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                 "calibration_offset_pct": 0.0,
                 "cal_anchor_official_rem": 89.5,
                 "cal_anchor_local_usd": 0.0,  # Mismatched v2.0 anchor!
-                "auto_capacity_usd": 450.0,
+                "auto_capacity_usd": 480.0,
                 "recent_official_rems": [89.5],
                 "last_official_weekly_pct": 89.5,
                 "last_update_ts": t0 + 7000,
@@ -210,8 +257,8 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             )
             self.assertTrue(new_led.get("cal_anchor_synced"))
             self.assertAlmostEqual(new_led["cal_anchor_local_usd"], 15.0, places=2)
-            # Capacity MUST stay at 450.0 instead of spiking to $1000+!
-            self.assertAlmostEqual(m["effective_capacity_usd"], 450.0, places=1)
+            # Capacity MUST stay at 480.0 instead of spiking to $1000+!
+            self.assertAlmostEqual(m["effective_capacity_usd"], 480.0, places=1)
 
     def test_multi_account_switch_caches_old_and_resumes_on_return(self) -> None:
         """Switching Account A -> Account B -> Account A preserves & reuses Account A's exact prior record!"""
@@ -251,13 +298,13 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                 eng._recompute_from_cache()
                 return eng.get_dashboard_state()["active_account"]["primary"]
 
-            # 1. Start on Account A (reset Dec 15), spend $9.0 (= 2.0% of $450)
+            # 1. Start on Account A (reset Dec 15), spend $9.6 (= 2.0% of $480 -> 6.4M neon input @ $1.5/M)
             p_a1 = fake_poll(95.0, "2026-12-15T12:15:17Z", t0)
             self.assertAlmostEqual(p_a1["my_used_pct"], 0.0, places=2)
 
             _write_transcript_lines(
                 home, "conv-a",
-                [{"step_index": 1, "created_at": "2026-12-09T04:10:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 3_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
+                [{"step_index": 1, "created_at": "2026-12-09T04:10:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 6_400_000, "output_tokens": 0, "cache_read_tokens": 0}],
             )
             p_a2 = fake_poll(93.0, "2026-12-15T12:15:17Z", t0 + 900)
             self.assertAlmostEqual(p_a2["my_used_pct"], 2.0, places=2)
@@ -266,10 +313,10 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             p_b1 = fake_poll(80.0, "2026-12-13T04:29:05Z", t0 + 1000)
             self.assertAlmostEqual(p_b1["my_used_pct"], 0.0, places=2)
 
-            # While on Account B, user spends $18.0 (= 4.0% of $450) -> MUST count on B ONLY, NOT on A!
+            # While on Account B, user spends $19.2 (= 4.0% of $480 -> 12.8M neon input) -> MUST count on B ONLY!
             _write_transcript_lines(
                 home, "conv-b",
-                [{"step_index": 1, "created_at": "2026-12-09T04:30:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 6_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
+                [{"step_index": 1, "created_at": "2026-12-09T04:30:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 12_800_000, "output_tokens": 0, "cache_read_tokens": 0}],
             )
             p_b2 = fake_poll(76.0, "2026-12-13T04:29:05Z", t0 + 2000)
             self.assertAlmostEqual(p_b2["my_used_pct"], 4.0, places=2)
@@ -278,10 +325,10 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             p_a3 = fake_poll(93.0, "2026-12-15T12:15:17Z", t0 + 2500)
             self.assertAlmostEqual(p_a3["my_used_pct"], 2.0, places=2)
 
-            # Spend another $4.5 (+1.0%) on Account A -> total on Account A is now 3.0% (2.0% prior + 1.0% new)!
+            # Spend another $4.8 (+1.0% -> 3.2M neon input) on Account A -> total on Account A is now 3.0%!
             _write_transcript_lines(
                 home, "conv-a",
-                [{"step_index": 2, "created_at": "2026-12-09T04:50:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 1_500_000, "output_tokens": 0, "cache_read_tokens": 0}],
+                [{"step_index": 2, "created_at": "2026-12-09T04:50:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 3_200_000, "output_tokens": 0, "cache_read_tokens": 0}],
                 append=True,
             )
             p_a4 = fake_poll(92.0, "2026-12-15T12:15:17Z", t0 + 3200)

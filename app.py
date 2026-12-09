@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import shutil
@@ -31,6 +32,138 @@ from core.quota_provider import resolve_proxy_url
 from ui.tray import NativeTrayIcon
 
 INDEX_HTML = BUNDLE_DIR / "ui" / "web" / "index.html"
+DASHBOARD_TITLE_PREFIX = "Antigravity 额度管家"
+GLOBAL_RUNTIME_LOCK = Path.home() / ".antigravity_quota_guard_runtime.json"
+_SINGLE_INSTANCE_MUTEX_NAME = "Local\\AntigravityQuotaGuard_SingleInstance_v1"
+
+
+def _find_dashboard_hwnds() -> list[int]:
+    """Find ONLY our own Edge --app dashboard windows by unique window title."""
+    if os.name != "nt":
+        return []
+    try:
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32
+        enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        found: list[int] = []
+
+        def _cb(hwnd: int, _lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+                    return True
+                cls = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(hwnd, cls, 128)
+                if cls.value != "Chrome_WidgetWin_1":
+                    return True
+                txt = ctypes.create_unicode_buffer(256)
+                user32.GetWindowTextW(hwnd, txt, 256)
+                if txt.value.startswith(DASHBOARD_TITLE_PREFIX):
+                    found.append(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc(_cb), 0)
+        return found
+    except Exception:
+        return []
+
+
+def focus_existing_dashboard_window() -> bool:
+    """Bring an already-open Quota Guard dashboard window to the foreground instead of opening a 2nd window."""
+    hwnds = _find_dashboard_hwnds()
+    if not hwnds or os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = hwnds[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception:
+        return False
+
+
+def close_dashboard_windows() -> None:
+    """Gracefully close ONLY our own dashboard app windows when exiting Quota Guard."""
+    if os.name != "nt":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        WM_CLOSE = 0x0010
+        for hwnd in _find_dashboard_hwnds():
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+    except Exception:
+        pass
+
+
+def _clear_stale_edge_sessions(profile_dir: Path) -> None:
+    """Remove Edge session-restore files inside our isolated profile so Edge never restores a 2nd ghost window."""
+    sessions_dir = profile_dir / "Default" / "Sessions"
+    if not sessions_dir.exists():
+        return
+    try:
+        for f in sessions_dir.iterdir():
+            if f.is_file():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _acquire_single_instance_mutex() -> tuple[int | None, bool]:
+    """Return (mutex_handle, already_exists) using a Windows Named Mutex across VBS & EXE."""
+    if os.name != "nt":
+        return None, False
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.CreateMutexW(None, False, _SINGLE_INSTANCE_MUTEX_NAME)
+        err = ctypes.get_last_error()
+        return int(handle) if handle else None, (err == 183)  # ERROR_ALREADY_EXISTS
+    except Exception:
+        return None, False
+
+
+def _release_single_instance_mutex(handle: int | None) -> None:
+    if handle and os.name == "nt":
+        try:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _write_global_runtime_lock(port: int, pid: int) -> None:
+    try:
+        tmp = GLOBAL_RUNTIME_LOCK.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"port": port, "pid": pid, "ts": time.time()}), encoding="utf-8")
+        os.replace(tmp, GLOBAL_RUNTIME_LOCK)
+    except OSError:
+        pass
+
+
+def _read_global_runtime_lock() -> dict[str, Any] | None:
+    if not GLOBAL_RUNTIME_LOCK.exists():
+        return None
+    try:
+        data = json.loads(GLOBAL_RUNTIME_LOCK.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _clear_global_runtime_lock(pid: int) -> None:
+    info = _read_global_runtime_lock()
+    if info and info.get("pid") == pid:
+        try:
+            GLOBAL_RUNTIME_LOCK.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def find_edge_executable() -> str | None:
@@ -47,10 +180,14 @@ def find_edge_executable() -> str | None:
 
 
 def open_dashboard_window(url: str, width: int = 980, height: int = 670) -> None:
+    # Never spawn a duplicate window if our dashboard is already open
+    if focus_existing_dashboard_window():
+        return
     edge = find_edge_executable()
     if edge:
         profile_dir = DATA_DIR / "edge_app_profile"
         profile_dir.mkdir(parents=True, exist_ok=True)
+        _clear_stale_edge_sessions(profile_dir)
         try:
             subprocess.Popen(
                 [
@@ -61,6 +198,8 @@ def open_dashboard_window(url: str, width: int = 980, height: int = 670) -> None
                     "--disable-extensions",
                     "--no-first-run",
                     "--no-default-browser-check",
+                    "--disable-session-crashed-bubble",
+                    "--hide-crash-restore-bubble",
                 ],
                 stdin=subprocess.DEVNULL,
                 close_fds=True,
@@ -74,21 +213,36 @@ def open_dashboard_window(url: str, width: int = 980, height: int = 670) -> None
     webbrowser.open(url)
 
 
-def try_wake_existing_instance(store: ConfigStore, open_ui: bool = True, launch_agy: bool = False) -> bool:
-    lock = store.read_runtime_lock()
-    if not lock or not lock.get("port"):
-        return False
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{lock['port']}/api/wakeup",
-        data=json.dumps({"open_ui": open_ui, "launch_agy": launch_agy}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=1.5) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
+def try_wake_existing_instance(
+    store: ConfigStore,
+    open_ui: bool = True,
+    launch_agy: bool = False,
+    fallback_ports: tuple[int, ...] = (),
+) -> bool:
+    ports: list[int] = []
+    for lock in (_read_global_runtime_lock(), store.read_runtime_lock()):
+        if lock and lock.get("port"):
+            p = int(lock["port"])
+            if p not in ports:
+                ports.append(p)
+    for p in fallback_ports:
+        if p not in ports:
+            ports.append(p)
+
+    for port in ports:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/wakeup",
+            data=json.dumps({"open_ui": open_ui, "launch_agy": launch_agy}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 def pick_available_port(preferred_port: int) -> int:
@@ -500,6 +654,8 @@ class QuotaGuardApp:
         )
         self.diagnostics.record_usage("startup", version=APP_VERSION, frozen=IS_FROZEN)
         self.store.write_runtime_lock(self.port, os.getpid())
+        if not self.headless:
+            _write_global_runtime_lock(self.port, os.getpid())
         self._server = ThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler_class())
         self._server.daemon_threads = True
 
@@ -532,6 +688,9 @@ class QuotaGuardApp:
             self.proxy_gate.stop()
             if self.tray:
                 self.tray.stop()
+            if not self.headless:
+                close_dashboard_windows()
+                _clear_global_runtime_lock(os.getpid())
             self.store.clear_runtime_lock(os.getpid())
             try:
                 self._server.server_close()
@@ -556,21 +715,36 @@ def main() -> int:
         args.with_antigravity or auto_launch
     )
 
-    if not args.headless and try_wake_existing_instance(
-        store, open_ui=not args.no_ui, launch_agy=want_launch_agy
-    ):
-        return 0
+    mutex_handle: int | None = None
+    if not args.headless:
+        mutex_handle, already_exists = _acquire_single_instance_mutex()
+        if already_exists:
+            # Another instance (VBS or EXE) is already running or unpacking: wake it and exit!
+            for _ in range(8):
+                if try_wake_existing_instance(
+                    store, open_ui=not args.no_ui, launch_agy=want_launch_agy, fallback_ports=(18765,)
+                ):
+                    break
+                time.sleep(0.35)
+            _release_single_instance_mutex(mutex_handle)
+            return 0
+        if try_wake_existing_instance(store, open_ui=not args.no_ui, launch_agy=want_launch_agy):
+            _release_single_instance_mutex(mutex_handle)
+            return 0
 
-    app = QuotaGuardApp(
-        headless=args.headless,
-        no_tray=args.no_tray or args.headless,
-        port_override=args.port,
-    )
-    start_minimized = bool((cfg.get("ui") or {}).get("start_minimized", False))
-    app.run(
-        open_ui_on_start=(not args.no_ui) and (not args.headless) and (not start_minimized),
-        launch_agy_on_start=want_launch_agy,
-    )
+    try:
+        app = QuotaGuardApp(
+            headless=args.headless,
+            no_tray=args.no_tray or args.headless,
+            port_override=args.port,
+        )
+        start_minimized = bool((cfg.get("ui") or {}).get("start_minimized", False))
+        app.run(
+            open_ui_on_start=(not args.no_ui) and (not args.headless) and (not start_minimized),
+            launch_agy_on_start=want_launch_agy,
+        )
+    finally:
+        _release_single_instance_mutex(mutex_handle)
     return 0
 
 
