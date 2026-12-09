@@ -1,13 +1,28 @@
-"""Dual-Source Fusion Quota Engine:
-  1) Local `transcript_full.jsonl` incremental scanner -> exact per-machine token cost (zero phantom drift,
-     zero offline loss, 100% physical isolation from other family members sharing the account).
-  2) Official `agy usage --json` -> exact live account remaining % (100% synced with official UI)
-     and authoritative weekly reset_time / sprint window.
+"""v2.1 Hybrid Anchored Auto-Calibrating Dual-Source Quota Engine.
+
+Core principles:
+  1) Official `agy usage --json` -> displayed verbatim (100% synced with Antigravity official UI),
+     provides exact weekly reset_time / sprint window and serves as physical conservation anchor.
+  2) Local `transcript_full.jsonl` -> exact per-machine token cost (zero phantom drift when idle,
+     zero missed offline turns, 100% physical isolation from other family members).
+  3) Physical Conservation Auto-Calibration:
+     Because my_real_drop <= total_official_drop (even with 6 concurrent family members!),
+     C_true >= delta_local_usd / (total_official_drop / 100). Whenever current capacity_usd
+     violates this proven lower bound, `auto` mode raises it automatically using 3-sample
+     median-smoothed official readings (immune to Google's ±0.6% dual-shard bounce).
+  4) Multi-Account Persistent Cache & Seamless Resume:
+     Switching accounts (via UI card, CC Switch, or directly inside Antigravity) freezes
+     the old account's open window & caches its complete ledger keyed by cycle_reset_time,
+     and seamlessly resumes it next time you log back into that account!
+  5) Lightweight Resource Footprint:
+     Zero 4s OS process scans; 5s local `os.stat` incremental scan (<0.2ms CPU) + calm
+     60s/120s official CLI sync.
 """
 
 from __future__ import annotations
 
 import copy
+import statistics
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -15,7 +30,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .activity import ActivityState, LocalActivityTracker
 from .config import ConfigStore
 from .quota_provider import (
     QuotaSnapshot,
@@ -27,10 +41,11 @@ from .quota_provider import (
 from .transcript_ledger import TranscriptLedger
 
 WEEK_SECONDS = 7 * 86400.0
+CACHE_RETENTION_SECONDS = 14 * 86400.0
+SHARD_TOLERANCE_PCT = 1.8  # Absorbs Google's ~0.6% shard jitter + ~1.0% in-flight pre-reservation
 
 
 def parse_iso_utc(ts_str: str) -> float | None:
-    """Parse ISO-8601 UTC timestamp into unix epoch seconds. Returns None for epoch-zero/invalid."""
     if not ts_str:
         return None
     s = ts_str.strip()
@@ -91,6 +106,47 @@ def _clip_windows_to_cycle(
     return clipped
 
 
+def _close_open_windows(ledgers: dict[str, Any], close_ts: float) -> None:
+    """Freeze all open tracking_windows in a ledger map at `close_ts`."""
+    for led in ledgers.values():
+        if isinstance(led, dict) and isinstance(led.get("tracking_windows"), list):
+            tw = led["tracking_windows"]
+            if tw and tw[-1][1] is None:
+                tw[-1][1] = close_ts
+
+
+def _reopen_windows(ledgers: dict[str, Any], open_ts: float) -> None:
+    """Resume tracking on a restored/reactivated ledger map by opening a fresh window `[open_ts, None]`."""
+    for led in ledgers.values():
+        if isinstance(led, dict) and isinstance(led.get("tracking_windows"), list):
+            if parse_iso_utc(str(led.get("cycle_reset_time", ""))) is None:
+                continue
+            tw = led["tracking_windows"]
+            if not tw or tw[-1][1] is not None:
+                tw.append([open_ts, None])
+
+
+def _extract_primary_reset_key(acct: dict[str, Any], snap_dict: dict[str, Any]) -> str:
+    """Extract canonical weekly reset_time string of primary model group as account cycle fingerprint."""
+    pref = acct.get("primary_group", "Gemini Models")
+    groups = snap_dict.get("groups") or []
+    grp = next((g for g in groups if g.get("name") == pref), groups[0] if groups else None)
+    if not grp:
+        return ""
+    wb = next((b for b in (grp.get("buckets") or []) if b.get("window") == "weekly"), None)
+    if not wb:
+        return ""
+    rt = str(wb.get("reset_time") or "")
+    return rt if parse_iso_utc(rt) is not None else ""
+
+
+def _prune_cycle_cache(cache: dict[str, Any], now_ts: float) -> None:
+    for k in list(cache.keys()):
+        entry = cache.get(k)
+        if not isinstance(entry, dict) or (now_ts - float(entry.get("cached_ts", 0.0))) > CACHE_RETENTION_SECONDS:
+            cache.pop(k, None)
+
+
 def evaluate_group_dual_source(
     *,
     account: dict[str, Any],
@@ -100,28 +156,28 @@ def evaluate_group_dual_source(
     is_active_account: bool,
     now_ts: float,
     allow_mutate_windows: bool = True,
+    record_official_sample: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
-    """Dual-source fusion state transition and metric computation for one model group.
+    """Hybrid anchored dual-source computation for one model group.
 
-    - Official `agy usage --json` drives exact displayed weekly_remaining_pct, 5h_remaining_pct,
-      reset_time, cycle boundaries, and sprint window (100% synced with official UI).
-    - Local `transcript_full.jsonl` drives personal consumption (`my_used_pct`) for shared
-      accounts (`member_count >= 2`), guaranteeing zero phantom drift, zero missed offline
-      usage, and 100% physical isolation from other family members.
-    - For solo users (`member_count == 1`), `my_used_pct` directly tracks official `100% - remaining`.
+    - Official weekly & 5h percentages are reported directly (100% synced with official UI).
+    - Personal usage for shared accounts (2-6 members) comes from exact local `transcript_full.jsonl`
+      divided by effective weekly capacity ($), which automatically self-corrects upward via
+      the physical conservation lower bound `C_true >= delta_local_usd / (official_drop + tol)`.
+    - Solo accounts (1 member) read official `100% - weekly_remaining_pct` directly.
     """
     member_count = max(1, int(account.get("member_count", 5)))
     reserve_buffer_pct = max(0.0, min(60.0, float(account.get("reserve_buffer_pct", 5.0))))
     sprint_hours = max(0.0, float(account.get("sprint_hours", 36.0)))
     warn_threshold_pct = max(0.0, min(100.0, float(account.get("warn_threshold_pct", 20.0))))
-    weekly_capacity_usd = max(5.0, float(account.get("weekly_capacity_usd", 180.0)))
+    capacity_mode = str(account.get("capacity_mode", "auto"))
+    configured_cap_usd = max(10.0, float(account.get("weekly_capacity_usd", 450.0)))
 
     group_name = str(group_dict.get("name", ""))
     buckets = group_dict.get("buckets") or []
     weekly_b = next((b for b in buckets if b.get("window") == "weekly"), None)
     five_h_b = next((b for b in buckets if b.get("window") == "5h"), None)
 
-    # Direct live official readings (NEVER frozen behind a stale low-water lock!)
     weekly_rem_pct = float(weekly_b["remaining_pct"]) if weekly_b else 100.0
     weekly_reset_str = str(weekly_b.get("reset_time", "")) if weekly_b else ""
     weekly_reset_ts = parse_iso_utc(weekly_reset_str)
@@ -140,18 +196,13 @@ def evaluate_group_dual_source(
     if is_new_ledger:
         windows: list[list[float | None]] = []
         if cycle_start_ts is not None:
-            # First-time initialization sanity check:
-            # If scanning back to cycle_start_ts produces much MORE USD than the ENTIRE
-            # account has consumed (meaning this PC was logged into another account earlier
-            # in the week before switching here), start tracking from now_ts instead of
-            # contaminating this account with old logs from a different account.
             start_anchor = cycle_start_ts
             if transcript_ledger is not None:
                 full_sum = transcript_ledger.summarize(
                     group_name=group_name,
                     windows=[(cycle_start_ts, weekly_reset_ts)],
                 )
-                implied_pct = (full_sum["cost_usd"] / weekly_capacity_usd) * 100.0
+                implied_pct = (full_sum["cost_usd"] / configured_cap_usd) * 100.0
                 if implied_pct > official_used_pct + 2.5:
                     start_anchor = now_ts
             windows = [[start_anchor, None if is_active_account else now_ts]]
@@ -163,7 +214,10 @@ def evaluate_group_dual_source(
             "calibration_offset_pct": 0.0,
             "cal_anchor_official_rem": round(weekly_rem_pct, 4),
             "cal_anchor_local_usd": 0.0,
+            "cal_anchor_synced": True,
+            "auto_capacity_usd": round(configured_cap_usd, 1),
             "suggested_capacity_usd": None,
+            "recent_official_rems": [round(weekly_rem_pct, 4)],
             "last_official_weekly_pct": round(weekly_rem_pct, 4),
             "last_update_ts": now_ts,
         }
@@ -182,7 +236,6 @@ def evaluate_group_dual_source(
                 rolled_over = True
 
         if rolled_over:
-            # Determine if this was a true forward weekly rollover vs switching to a different account
             forward_week = (
                 prev_reset_ts is not None
                 and weekly_reset_ts is not None
@@ -192,6 +245,8 @@ def evaluate_group_dual_source(
             if cycle_start_ts is not None:
                 start_anchor = cycle_start_ts if forward_week else now_ts
                 windows = [[start_anchor, None if is_active_account else now_ts]]
+            # Carry forward learned auto_capacity_usd across normal weekly rollovers of the same account!
+            carried_cap = float(new_ledger.get("auto_capacity_usd") or configured_cap_usd) if forward_week else configured_cap_usd
             new_ledger = {
                 "cycle_reset_time": weekly_reset_str,
                 "cycle_start_ts": cycle_start_ts,
@@ -199,12 +254,14 @@ def evaluate_group_dual_source(
                 "calibration_offset_pct": 0.0,
                 "cal_anchor_official_rem": round(weekly_rem_pct, 4),
                 "cal_anchor_local_usd": 0.0,
-                "suggested_capacity_usd": new_ledger.get("suggested_capacity_usd"),
+                "cal_anchor_synced": True,
+                "auto_capacity_usd": round(carried_cap, 1),
+                "suggested_capacity_usd": new_ledger.get("suggested_capacity_usd") if forward_week else None,
+                "recent_official_rems": [round(weekly_rem_pct, 4)],
                 "last_official_weekly_pct": round(weekly_rem_pct, 4),
                 "last_update_ts": now_ts,
             }
         else:
-            # Previously unused group (1970-01-01) just started its first real cycle
             if prev_reset_ts is None and weekly_reset_ts is not None and cycle_start_ts is not None:
                 new_ledger["cycle_reset_time"] = weekly_reset_str
                 new_ledger["cycle_start_ts"] = cycle_start_ts
@@ -225,12 +282,18 @@ def evaluate_group_dual_source(
                     if tw and tw[-1][1] is None:
                         tw[-1][1] = now_ts
 
+            if record_official_sample:
+                recent = list(new_ledger.get("recent_official_rems") or [])
+                recent.append(round(weekly_rem_pct, 4))
+                new_ledger["recent_official_rems"] = recent[-3:]
             new_ledger["last_official_weekly_pct"] = round(weekly_rem_pct, 4)
             new_ledger["last_update_ts"] = now_ts
 
-    # Summarize local transcript_full.jsonl events inside this cycle's active windows
+    # Summarize local transcript_full.jsonl events strictly inside THIS account's active windows
     local_stats = {
         "cost_usd": 0.0,
+        "uncached_usd": 0.0,
+        "cache_usd": 0.0,
         "requests": 0,
         "input_tokens": 0,
         "output_tokens": 0,
@@ -248,27 +311,69 @@ def evaluate_group_dual_source(
     local_usd = float(local_stats["cost_usd"])
     cal_offset = float(new_ledger.get("calibration_offset_pct", 0.0))
 
-    # Initialize calibration anchor USD on first evaluation
+    # Median-smoothed official remaining filters ±0.6% dual-shard bounce for calibration ONLY
+    recent_rems = new_ledger.get("recent_official_rems") or [weekly_rem_pct]
+    smoothed_official_rem = float(statistics.median(recent_rems))
+
+    # Effective weekly capacity ($)
+    auto_cap = float(new_ledger.get("auto_capacity_usd") or configured_cap_usd)
+    if capacity_mode == "manual":
+        effective_cap_usd = configured_cap_usd
+    else:
+        effective_cap_usd = max(10.0, auto_cap)
+
     if is_new_ledger or rolled_over:
         new_ledger["cal_anchor_local_usd"] = round(local_usd, 4)
-    else:
-        # Online empirical C_week suggestion (when significant local usage & official drop observed)
-        anchor_rem = float(new_ledger.get("cal_anchor_official_rem", weekly_rem_pct))
-        anchor_usd = float(new_ledger.get("cal_anchor_local_usd", local_usd))
-        d_usd = local_usd - anchor_usd
-        d_pct = anchor_rem - weekly_rem_pct
-        if d_usd >= 5.0 and d_pct >= 2.5:
-            implied = d_usd / (d_pct / 100.0)
-            if 20.0 <= implied <= 2000.0:
-                new_ledger["suggested_capacity_usd"] = round(implied, 1)
+        new_ledger["cal_anchor_official_rem"] = round(weekly_rem_pct, 4)
+        new_ledger["cal_anchor_synced"] = True
+    elif is_active_account and member_count >= 2 and record_official_sample:
+        if not new_ledger.get("cal_anchor_synced"):
+            # Re-sync anchor on first fresh official poll after schema migration
+            new_ledger["cal_anchor_local_usd"] = round(local_usd, 4)
+            new_ledger["cal_anchor_official_rem"] = round(weekly_rem_pct, 4)
+            new_ledger["cal_anchor_synced"] = True
+        else:
+            anchor_rem = float(new_ledger.get("cal_anchor_official_rem", smoothed_official_rem))
+            anchor_usd = float(new_ledger.get("cal_anchor_local_usd", local_usd))
+            d_usd = local_usd - anchor_usd
+
+            # If official quota rebounded upward after an initial in-flight dip while spend is minimal,
+            # lift the anchor so future drops aren't underestimated.
+            if smoothed_official_rem > anchor_rem and d_usd < 3.0:
+                anchor_rem = smoothed_official_rem
+                anchor_usd = local_usd
+                d_usd = 0.0
+                new_ledger["cal_anchor_official_rem"] = round(anchor_rem, 4)
+                new_ledger["cal_anchor_local_usd"] = round(anchor_usd, 4)
+
+            # Use min(live, median) so a real drop is seen immediately (no 1-poll median lag),
+            # while upward stale-shard bounces are still smoothed out.
+            eff_now_rem = min(weekly_rem_pct, smoothed_official_rem)
+            d_official_pct = max(0.0, anchor_rem - eff_now_rem)
+
+            # Proven physical conservation lower bound (valid even with 6 concurrent family members!):
+            # Since my_real_drop <= total_official_drop, C_true >= d_usd / ((d_official_pct + tol) / 100).
+            # Require >= 2 official samples AND either real drop >= 0.5% or substantial spend >= $12
+            # so brief eventual-consistency lag never triggers a false spike.
+            if len(recent_rems) >= 2 and (
+                (d_usd >= 6.0 and d_official_pct >= 0.5) or d_usd >= 12.0
+            ):
+                lower_bound_cap = d_usd / ((d_official_pct + SHARD_TOLERANCE_PCT) / 100.0)
+                lower_bound_cap = max(80.0, min(1200.0, lower_bound_cap))
+                if capacity_mode == "auto" and lower_bound_cap > effective_cap_usd:
+                    effective_cap_usd = round(lower_bound_cap, 1)
+                    new_ledger["auto_capacity_usd"] = effective_cap_usd
+
+            if d_usd >= 6.0 and d_official_pct >= 2.0:
+                implied_mid = d_usd / (d_official_pct / 100.0)
+                if 50.0 <= implied_mid <= 1500.0:
+                    new_ledger["suggested_capacity_usd"] = round(implied_mid, 1)
 
     if member_count == 1:
-        # Solo mode: 100% synced with official account usage directly
         my_used_eff = max(0.0, official_used_pct + cal_offset)
         others_used_eff = 0.0
     else:
-        # Shared family mode: exact local transcript_full.jsonl token cost / weekly_capacity_usd
-        my_used_from_logs = (local_usd / weekly_capacity_usd) * 100.0
+        my_used_from_logs = (local_usd / effective_cap_usd) * 100.0
         my_used_eff = max(0.0, my_used_from_logs + cal_offset)
         others_used_eff = max(0.0, official_used_pct - my_used_eff)
 
@@ -317,6 +422,7 @@ def evaluate_group_dual_source(
         "group_name": group_name,
         "status": status,
         "is_sprint": is_sprint,
+        "is_paused_cached": not is_active_account,
         "local_available_pct": round(local_available_pct, 2),
         "normal_local_pct": round(normal_local_pct, 2),
         "effective_avail_account_pct": round(effective_avail_account_pct, 3),
@@ -329,20 +435,20 @@ def evaluate_group_dual_source(
         "weekly_reset_countdown": format_duration_cn(sec_to_weekly_reset),
         "sprint_starts_in": format_duration_cn(sec_until_sprint) if sec_until_sprint else None,
         "five_h_reset_countdown": format_duration_cn(sec_to_5h_reset) if five_h_b else "",
-        # Local transcript_full.jsonl exact telemetry
         "local_cost_usd": round(local_usd, 3),
+        "local_uncached_usd": round(float(local_stats["uncached_usd"]), 3),
+        "local_cache_usd": round(float(local_stats["cache_usd"]), 3),
         "local_requests": int(local_stats["requests"]),
-        "local_input_tokens": int(local_stats["input_tokens"]),
-        "local_output_tokens": int(local_stats["output_tokens"]),
-        "local_cache_read_tokens": int(local_stats["cache_read_tokens"]),
-        "weekly_capacity_usd": round(weekly_capacity_usd, 1),
+        "capacity_mode": capacity_mode,
+        "effective_capacity_usd": round(effective_cap_usd, 1),
+        "weekly_capacity_usd": round(configured_cap_usd, 1),
         "suggested_capacity_usd": new_ledger.get("suggested_capacity_usd"),
     }
     return new_ledger, metrics, rolled_over
 
 
 class QuotaEngine:
-    """Dual-source background orchestrator: fast 4s local transcript scan + calm 45–60s official CLI sync."""
+    """Ultra-lightweight background orchestrator with persistent multi-account cache & resume."""
 
     def __init__(
         self,
@@ -353,7 +459,6 @@ class QuotaEngine:
     ) -> None:
         self.store = store
         self.user_home = user_home or Path.home()
-        self.activity_tracker = LocalActivityTracker(user_home=self.user_home)
         self.default_transcript = TranscriptLedger(user_home=self.user_home)
         self._profile_transcripts: dict[str, TranscriptLedger] = {}
         self.on_state_change = on_state_change
@@ -365,21 +470,17 @@ class QuotaEngine:
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._polling = False
-        self._last_activity: ActivityState | None = None
         self._last_cli_poll_ts: float = 0.0
         self._computed: dict[str, dict[str, Any]] = {}
         self._last_alert_state: dict[str, str] = {}
         self._ccswitch_info: dict[str, Any] = probe_ccswitch_status()
         self._switch_hint: str = ""
 
-        # Initial fast local transcript scan (<10ms)
         self.default_transcript.scan_incremental()
         self._recompute_from_cache()
 
     def _get_transcript_for_account(self, acct: dict[str, Any]) -> TranscriptLedger | None:
         ptype = acct.get("provider_type", "agy_default")
-        if ptype == "snapshot_file":
-            return self.default_transcript
         if ptype == "agy_profile":
             prof = ((acct.get("provider_config") or {}).get("env_userprofile") or "").strip()
             if prof:
@@ -387,6 +488,10 @@ class QuotaEngine:
                     self._profile_transcripts[prof] = TranscriptLedger(user_home=Path(prof))
                 return self._profile_transcripts[prof]
         return self.default_transcript
+
+    def _is_locally_active(self, grace_sec: float = 180.0) -> bool:
+        last_ev = self.default_transcript.latest_event_ts()
+        return last_ev > 0 and (time.time() - last_ev) <= grace_sec
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -406,10 +511,9 @@ class QuotaEngine:
         return self.get_dashboard_state()
 
     def _scan_local_transcripts_fast(self) -> bool:
-        """Scan local transcript_full.jsonl incrementally (<1ms). Returns True if new turns arrived."""
-        added = self.default_transcript.scan_incremental(min_interval_sec=1.5)
+        added = self.default_transcript.scan_incremental(min_interval_sec=2.0)
         for tl in list(self._profile_transcripts.values()):
-            added += tl.scan_incremental(min_interval_sec=1.5)
+            added += tl.scan_incremental(min_interval_sec=2.0)
         if added > 0:
             self._recompute_from_cache()
             state = self.get_dashboard_state()
@@ -418,7 +522,6 @@ class QuotaEngine:
                     self.on_state_change(state)
                 except Exception:
                     pass
-            # Immediately check alerts / proxy gate on local exhaustion (no waiting 45s for CLI poll!)
             active = state.get("active_account")
             primary = active.get("primary") if active else None
             if active and primary:
@@ -446,6 +549,7 @@ class QuotaEngine:
                 pass
 
     def _loop(self) -> None:
+        """Ultra-low-CPU loop: 5s local file stat check (<0.2ms), 60s/120s official CLI poll."""
         try:
             self.poll_accounts()
         except Exception:
@@ -453,30 +557,22 @@ class QuotaEngine:
         while not self._stop_event.is_set():
             cfg = self.store.get_config()
             ui_cfg = cfg.get("ui", {})
-            local_step = max(2.0, min(15.0, float(ui_cfg.get("local_scan_interval_sec", 4))))
+            local_step = max(3.0, min(15.0, float(ui_cfg.get("local_scan_interval_sec", 5))))
             self._wake_event.clear()
             self._wake_event.wait(timeout=local_step)
             if self._stop_event.is_set():
                 break
 
             try:
-                # 1. Ultra-fast local transcript scan every ~4s
-                had_new_turn = self._scan_local_transcripts_fast()
-                grace = float(ui_cfg.get("activity_grace_sec", 75))
-                act = self.activity_tracker.sample(grace_sec=grace)
-                # Also reflect recent transcript event as active
-                last_ev = self.default_transcript.latest_event_ts()
-                if last_ev > 0 and (time.time() - last_ev) <= grace:
-                    act.is_locally_active = True
-                self._last_activity = act
-
-                # 2. Calm official CLI sync every 45s (active) / 60s (idle)
+                had_new = self._scan_local_transcripts_fast()
+                grace = float(ui_cfg.get("activity_grace_sec", 180))
+                active_now = had_new or self._is_locally_active(grace_sec=grace)
                 cli_interval = (
-                    float(ui_cfg.get("active_poll_interval_sec", 45))
-                    if (act.is_locally_active or had_new_turn)
-                    else float(ui_cfg.get("poll_interval_sec", 60))
+                    float(ui_cfg.get("active_poll_interval_sec", 60))
+                    if active_now
+                    else float(ui_cfg.get("poll_interval_sec", 120))
                 )
-                cli_interval = max(20.0, min(600.0, cli_interval))
+                cli_interval = max(30.0, min(600.0, cli_interval))
                 if time.time() - self._last_cli_poll_ts >= cli_interval:
                     self.poll_accounts()
             except Exception:
@@ -515,6 +611,113 @@ class QuotaEngine:
         except Exception as exc:
             return acct_id, None, str(exc)
 
+    def _handle_detected_account_switch(
+        self,
+        mutable_cfg: dict[str, Any],
+        polled_acct: dict[str, Any],
+        snap_dict: dict[str, Any],
+        now_ts: float,
+    ) -> dict[str, Any]:
+        """Auto-detect when the user switched Antigravity accounts directly outside our UI.
+
+        1) If the incoming weekly reset_time matches ANOTHER configured `agy_default` card:
+           freeze the old card (preserving 100% of its usage & cache), auto-switch active_account_id
+           to the matched card, and resume the matched card's previous ledger!
+        2) Otherwise, if it's a different account (not a normal +7d weekly rollover) on the same card:
+           cache the old account's complete ledger under `cycle_cache[old_reset_time]`, and restore
+           `cycle_cache[new_reset_time]` if we previously logged into that account!
+        """
+        if polled_acct.get("provider_type", "agy_default") != "agy_default":
+            return polled_acct
+
+        new_key = _extract_primary_reset_key(polled_acct, snap_dict)
+        if not new_key:
+            return polled_acct
+        new_ts = parse_iso_utc(new_key)
+        if new_ts is None:
+            return polled_acct
+
+        pref = polled_acct.get("primary_group", "Gemini Models")
+        cur_led = (polled_acct.get("ledgers") or {}).get(pref) or {}
+        old_key = str(cur_led.get("cycle_reset_time") or "")
+        old_ts = parse_iso_utc(old_key)
+
+        if old_ts is None or abs(new_ts - old_ts) <= 12 * 3600:
+            self._switch_hint = ""
+            return polled_acct
+
+        # Case 1: Check if new_key matches another configured agy_default card!
+        for other in mutable_cfg.get("accounts") or []:
+            if other["id"] == polled_acct["id"]:
+                continue
+            if other.get("provider_type", "agy_default") != "agy_default":
+                continue
+            o_led = (other.get("ledgers") or {}).get(other.get("primary_group", "Gemini Models")) or {}
+            o_ts = parse_iso_utc(str(o_led.get("cycle_reset_time") or ""))
+            if o_ts is not None and abs(o_ts - new_ts) <= 300:
+                # Freeze old card & seamlessly resume matched card!
+                _close_open_windows(polled_acct.get("ledgers") or {}, now_ts)
+                mutable_cfg["active_account_id"] = other["id"]
+                _reopen_windows(other.get("ledgers") or {}, now_ts)
+                self._switch_hint = f"已自动识别账号切换至「{other['name']}」，原账号记录已安全缓存。"
+                return other
+
+        # Case 2: Different account on the same single card (not a normal +7d weekly rollover)
+        is_normal_next_week = (5 * 86400) <= (new_ts - old_ts) <= (9 * 86400)
+        if not is_normal_next_week:
+            cache = polled_acct.setdefault("cycle_cache", {})
+            _prune_cycle_cache(cache, now_ts)
+
+            # Freeze and archive old account's ledger + snapshot in cycle_cache
+            old_ledgers = copy.deepcopy(polled_acct.get("ledgers") or {})
+            _close_open_windows(old_ledgers, now_ts)
+            cache[old_key] = {
+                "ledgers": old_ledgers,
+                "last_snapshot": copy.deepcopy(polled_acct.get("last_snapshot")),
+                "cached_ts": now_ts,
+            }
+
+            # If we have a cached record for `new_key`, restore and resume it!
+            restored_key = next(
+                (ck for ck in cache if (parse_iso_utc(ck) is not None and abs(parse_iso_utc(ck) - new_ts) <= 300)),
+                None,
+            )
+            if restored_key:
+                restored_ledgers = copy.deepcopy(cache[restored_key].get("ledgers") or {})
+                _reopen_windows(restored_ledgers, now_ts)
+                polled_acct["ledgers"] = restored_ledgers
+                self._switch_hint = "检测到切回历史账号，已自动恢复并复用该账号此前的本周使用记录。"
+            else:
+                # Brand-new account switched into mid-session: seed tracking_windows at now_ts
+                # so earlier transcript_full.jsonl entries from the previous account NEVER leak in!
+                fresh_ledgers: dict[str, Any] = {}
+                configured_cap = max(10.0, float(polled_acct.get("weekly_capacity_usd", 450.0)))
+                for g in snap_dict.get("groups") or []:
+                    gname = str(g.get("name", ""))
+                    wb = next((b for b in (g.get("buckets") or []) if b.get("window") == "weekly"), None)
+                    w_rem = float(wb["remaining_pct"]) if wb else 100.0
+                    w_rst = str(wb.get("reset_time", "")) if wb else ""
+                    w_ts = parse_iso_utc(w_rst)
+                    c_start = (w_ts - WEEK_SECONDS) if w_ts is not None else None
+                    fresh_ledgers[gname] = {
+                        "cycle_reset_time": w_rst,
+                        "cycle_start_ts": c_start,
+                        "tracking_windows": [[now_ts, None]] if c_start is not None else [],
+                        "calibration_offset_pct": 0.0,
+                        "cal_anchor_official_rem": round(w_rem, 4),
+                        "cal_anchor_local_usd": 0.0,
+                        "cal_anchor_synced": True,
+                        "auto_capacity_usd": round(configured_cap, 1),
+                        "suggested_capacity_usd": None,
+                        "recent_official_rems": [],
+                        "last_official_weekly_pct": round(w_rem, 4),
+                        "last_update_ts": now_ts,
+                    }
+                polled_acct["ledgers"] = fresh_ledgers
+                self._switch_hint = "检测到切换至新账号，已缓存旧账号记录并为新账号独立起算。"
+
+        return polled_acct
+
     def poll_accounts(
         self,
         target_account_id: str | None = None,
@@ -526,19 +729,11 @@ class QuotaEngine:
             self._polling = True
 
         try:
-            # Always scan local transcripts first so local cost is 100% fresh alongside CLI reading
             self.default_transcript.scan_incremental()
             for tl in list(self._profile_transcripts.values()):
                 tl.scan_incremental()
 
             cfg = self.store.get_config()
-            ui_cfg = cfg.get("ui", {})
-            grace = float(ui_cfg.get("activity_grace_sec", 75))
-            activity = self.activity_tracker.sample(grace_sec=grace)
-            last_ev = self.default_transcript.latest_event_ts()
-            if last_ev > 0 and (time.time() - last_ev) <= grace:
-                activity.is_locally_active = True
-            self._last_activity = activity
             self._ccswitch_info = probe_ccswitch_status()
 
             accounts = cfg.get("accounts") or []
@@ -569,6 +764,7 @@ class QuotaEngine:
                     continue
                 if target_account_id and a["id"] != target_account_id:
                     continue
+                # Inactive `agy_default` cards are NOT polled — they stay frozen with cached records!
                 if a.get("provider_type", "agy_default") == "agy_default" and a["id"] != active_id:
                     if target_account_id != a["id"]:
                         continue
@@ -590,50 +786,53 @@ class QuotaEngine:
             pending_alerts: list[tuple[dict[str, Any], dict[str, Any]]] = []
 
             def _apply_updates(mutable_cfg: dict[str, Any]) -> None:
-                cur_active = mutable_cfg.get("active_account_id")
-                for acct in mutable_cfg.get("accounts") or []:
-                    aid = acct["id"]
-                    if aid not in results:
+                for polled_id, (snap, err) in results.items():
+                    acct = next((a for a in (mutable_cfg.get("accounts") or []) if a["id"] == polled_id), None)
+                    if acct is None:
                         continue
-                    snap, err = results[aid]
-                    acct["last_poll_ts"] = now_ts
                     if err:
+                        acct["last_poll_ts"] = now_ts
                         acct["consecutive_errors"] = int(acct.get("consecutive_errors", 0)) + 1
                         acct["last_error"] = err
                         continue
-
-                    acct["consecutive_errors"] = 0
-                    acct["last_error"] = ""
                     if snap is None:
                         continue
 
                     snap_dict = snap.to_dict()
-                    acct["last_snapshot"] = snap_dict
-                    ledgers = acct.setdefault("ledgers", {})
-                    group_metrics: list[dict[str, Any]] = []
-                    tl = self._get_transcript_for_account(acct)
-                    is_acct_active = (aid == cur_active) or (acct.get("provider_type") == "agy_profile")
+                    # May auto-switch to another matched card OR restore cached ledger on single card!
+                    target_acct = self._handle_detected_account_switch(mutable_cfg, acct, snap_dict, now_ts)
+                    target_acct["last_poll_ts"] = now_ts
+                    target_acct["consecutive_errors"] = 0
+                    target_acct["last_error"] = ""
+                    target_acct["last_snapshot"] = snap_dict
 
-                    self._check_account_switch_hint(mutable_cfg, acct, snap_dict)
+                    ledgers = target_acct.setdefault("ledgers", {})
+                    group_metrics: list[dict[str, Any]] = []
+                    tl = self._get_transcript_for_account(target_acct)
+                    is_acct_active = (
+                        target_acct["id"] == mutable_cfg.get("active_account_id")
+                        or target_acct.get("provider_type") == "agy_profile"
+                    )
 
                     for g in snap_dict.get("groups") or []:
                         gname = g.get("name", "")
                         new_ledger, metrics, _ = evaluate_group_dual_source(
-                            account=acct,
+                            account=target_acct,
                             group_dict=g,
                             ledger=ledgers.get(gname),
                             transcript_ledger=tl,
                             is_active_account=is_acct_active,
                             now_ts=now_ts,
                             allow_mutate_windows=True,
+                            record_official_sample=True,
                         )
                         ledgers[gname] = new_ledger
                         group_metrics.append(metrics)
 
-                    primary = self._pick_primary_metric(acct, group_metrics)
-                    self._computed[aid] = {"groups": group_metrics, "primary": primary}
+                    primary = self._pick_primary_metric(target_acct, group_metrics)
+                    self._computed[target_acct["id"]] = {"groups": group_metrics, "primary": primary}
                     if primary is not None:
-                        pending_alerts.append((copy.deepcopy(acct), copy.deepcopy(primary)))
+                        pending_alerts.append((copy.deepcopy(target_acct), copy.deepcopy(primary)))
 
             self.store.update_config(_apply_updates)
             self._recompute_from_cache()
@@ -652,7 +851,7 @@ class QuotaEngine:
             self._poll_lock.release()
 
     def switch_active_account(self, new_account_id: str) -> dict[str, Any]:
-        """Switch active account card while cleanly closing old account's transcript windows."""
+        """Manually switch active card: freezes old account's usage & resumes target card's cached ledger."""
         now_ts = time.time()
 
         def _upd(cfg: dict[str, Any]) -> None:
@@ -666,54 +865,14 @@ class QuotaEngine:
             for a in accts:
                 if a.get("provider_type", "agy_default") != "agy_default":
                     continue
-                for led in (a.get("ledgers") or {}).values():
-                    if not isinstance(led, dict) or "tracking_windows" not in led:
-                        continue
-                    tw = led["tracking_windows"]
-                    if a["id"] == old_id:
-                        if tw and tw[-1][1] is None:
-                            tw[-1][1] = now_ts
-                    elif a["id"] == new_account_id:
-                        if not tw or tw[-1][1] is not None:
-                            tw.append([now_ts, None])
+                if a["id"] == old_id:
+                    _close_open_windows(a.get("ledgers") or {}, now_ts)
+                elif a["id"] == new_account_id:
+                    _reopen_windows(a.get("ledgers") or {}, now_ts)
 
         self.store.update_config(_upd)
-        return self.recompute_and_notify()
-
-    def _check_account_switch_hint(
-        self,
-        cfg: dict[str, Any],
-        current_acct: dict[str, Any],
-        snap_dict: dict[str, Any],
-    ) -> None:
-        if current_acct.get("provider_type", "agy_default") != "agy_default":
-            return
-        cur_primary = current_acct.get("primary_group", "Gemini Models")
-        cur_group = next(
-            (g for g in (snap_dict.get("groups") or []) if g.get("name") == cur_primary),
-            (snap_dict.get("groups") or [None])[0],
-        )
-        if not cur_group:
-            return
-        wb = next((b for b in (cur_group.get("buckets") or []) if b.get("window") == "weekly"), None)
-        new_reset_ts = parse_iso_utc(wb.get("reset_time", "")) if wb else None
-        if new_reset_ts is None:
-            self._switch_hint = ""
-            return
-        cur_ledger = (current_acct.get("ledgers") or {}).get(cur_group.get("name", "")) or {}
-        old_reset_ts = parse_iso_utc(cur_ledger.get("cycle_reset_time", ""))
-        if old_reset_ts is None or abs(new_reset_ts - old_reset_ts) <= 300:
-            self._switch_hint = ""
-            return
-        for other in cfg.get("accounts") or []:
-            if other["id"] == current_acct["id"]:
-                continue
-            ol = (other.get("ledgers") or {}).get(cur_group.get("name", "")) or {}
-            ots = parse_iso_utc(ol.get("cycle_reset_time", ""))
-            if ots is not None and abs(ots - new_reset_ts) <= 300:
-                self._switch_hint = f"检测到当前登录账号刷新时间与「{other['name']}」吻合，可点击顶部卡片切换。"
-                return
         self._switch_hint = ""
+        return self.recompute_and_notify()
 
     @staticmethod
     def _pick_primary_metric(
@@ -753,6 +912,7 @@ class QuotaEngine:
                     is_active_account=is_acct_active,
                     now_ts=now_ts,
                     allow_mutate_windows=False,
+                    record_official_sample=False,
                 )
                 group_metrics.append(metrics)
             self._computed[aid] = {
@@ -772,7 +932,6 @@ class QuotaEngine:
         return state
 
     def calibrate_usage(self, account_id: str, group_name: str, target_my_used_pct: float) -> dict[str, Any]:
-        """Calibrate personal used % by adjusting calibration_offset_pct relative to current log-based value."""
         target = max(0.0, min(100.0, float(target_my_used_pct)))
         self.default_transcript.scan_incremental()
         now_ts = time.time()
@@ -783,7 +942,13 @@ class QuotaEngine:
                     continue
                 led = acct.setdefault("ledgers", {}).setdefault(group_name, {})
                 member_count = max(1, int(acct.get("member_count", 5)))
-                cap_usd = max(5.0, float(acct.get("weekly_capacity_usd", 180.0)))
+                cap_mode = str(acct.get("capacity_mode", "auto"))
+                cap_usd = max(
+                    10.0,
+                    float(led.get("auto_capacity_usd") or acct.get("weekly_capacity_usd", 450.0))
+                    if cap_mode == "auto"
+                    else float(acct.get("weekly_capacity_usd", 450.0)),
+                )
                 if member_count == 1:
                     last_rem = float(led.get("last_official_weekly_pct", 100.0))
                     base_pct = max(0.0, 100.0 - last_rem)
@@ -791,7 +956,9 @@ class QuotaEngine:
                     tl = self._get_transcript_for_account(acct)
                     c_start = led.get("cycle_start_ts") or (now_ts - WEEK_SECONDS)
                     c_end = parse_iso_utc(str(led.get("cycle_reset_time", "")))
-                    clipped = _clip_windows_to_cycle(led.get("tracking_windows") or [[c_start, None]], float(c_start), c_end)
+                    clipped = _clip_windows_to_cycle(
+                        led.get("tracking_windows") or [[c_start, None]], float(c_start), c_end
+                    )
                     usd = tl.summarize(group_name=group_name, windows=clipped)["cost_usd"] if tl else 0.0
                     base_pct = (usd / cap_usd) * 100.0
                 led["calibration_offset_pct"] = round(target - base_pct, 4)
@@ -801,7 +968,6 @@ class QuotaEngine:
         return self.recompute_and_notify()
 
     def reset_local_ledger(self, account_id: str, group_name: str | None = None) -> dict[str, Any]:
-        """Reset local personal counting starting right now (my_used_pct -> 0.00%)."""
         now_ts = time.time()
 
         def _upd(cfg: dict[str, Any]) -> None:
@@ -825,6 +991,8 @@ class QuotaEngine:
         cfg = self.store.get_config()
         active_id = cfg.get("active_account_id")
         proxy_url = resolve_proxy_url(cfg.get("proxy", {}), cfg.get("launcher", {}))
+        grace = float((cfg.get("ui") or {}).get("activity_grace_sec", 180))
+        local_active = self._is_locally_active(grace_sec=grace)
 
         accounts_view: list[dict[str, Any]] = []
         for acct in cfg.get("accounts") or []:
@@ -843,9 +1011,11 @@ class QuotaEngine:
                     "reserve_buffer_pct": acct.get("reserve_buffer_pct", 5.0),
                     "sprint_hours": acct.get("sprint_hours", 36.0),
                     "warn_threshold_pct": acct.get("warn_threshold_pct", 20.0),
-                    "weekly_capacity_usd": acct.get("weekly_capacity_usd", 180.0),
+                    "capacity_mode": acct.get("capacity_mode", "auto"),
+                    "weekly_capacity_usd": acct.get("weekly_capacity_usd", 450.0),
                     "primary_group": acct.get("primary_group", "Gemini Models"),
                     "enforcement_mode": acct.get("enforcement_mode", "remind"),
+                    "cached_cycles_count": len(acct.get("cycle_cache") or {}),
                     "last_error": acct.get("last_error", ""),
                     "consecutive_errors": int(acct.get("consecutive_errors", 0)),
                     "last_poll_ts": acct.get("last_poll_ts", 0.0),
@@ -865,7 +1035,10 @@ class QuotaEngine:
             "active_account_id": active_id,
             "active_account": active_view,
             "accounts": accounts_view,
-            "activity": self._last_activity.to_dict() if self._last_activity else None,
+            "activity": {
+                "is_locally_active": local_active,
+                "latest_event_ts": self.default_transcript.latest_event_ts(),
+            },
             "proxy_effective": proxy_url,
             "ccswitch": self._ccswitch_info,
             "switch_hint": self._switch_hint,

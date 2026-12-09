@@ -181,7 +181,9 @@ class QuotaGuardApp:
     def get_enriched_state(self) -> dict[str, Any]:
         st = self.engine.get_dashboard_state()
         gate_st = self.proxy_gate.status()
-        gate_st["antigravity_attached"] = self._launched_via_gate or gate_st["active_tunnels"] > 0
+        gate_st["antigravity_attached"] = (
+            self._launched_via_gate or gate_st["active_tunnels"] > 0 or gate_st.get("seen_traffic", False)
+        )
         st["proxy_gate"] = gate_st
         return st
 
@@ -394,7 +396,7 @@ class QuotaGuardApp:
                         editable = {
                             "name", "color", "enabled", "provider_type",
                             "member_count", "reserve_buffer_pct", "sprint_hours",
-                            "warn_threshold_pct", "weekly_capacity_usd",
+                            "warn_threshold_pct", "capacity_mode", "weekly_capacity_usd",
                             "primary_group", "enforcement_mode",
                         }
                         def _upd_acct(cfg: dict[str, Any]) -> None:
@@ -404,7 +406,15 @@ class QuotaGuardApp:
                                         if k in editable:
                                             if k == "enforcement_mode" and v not in ("remind", "interrupt"):
                                                 v = "remind"
+                                            if k == "capacity_mode" and v not in ("auto", "manual"):
+                                                v = "auto"
                                             a[k] = v
+                                    # When user explicitly edits weekly_capacity_usd, align auto_capacity_usd too
+                                    if "weekly_capacity_usd" in body:
+                                        new_cap = max(10.0, float(body["weekly_capacity_usd"]))
+                                        for led in (a.get("ledgers") or {}).values():
+                                            if isinstance(led, dict):
+                                                led["auto_capacity_usd"] = round(new_cap, 1)
                                     if isinstance(body.get("provider_config"), dict):
                                         a.setdefault("provider_config", {}).update(body["provider_config"])
                                     break

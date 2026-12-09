@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Antigravity 额度管家"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
@@ -61,12 +61,14 @@ def make_default_account(
         "reserve_buffer_pct": 5.0,       # Buffer held outside equal split (e.g. 5%)
         "sprint_hours": 36.0,            # Hours before weekly reset to lift personal cap
         "warn_threshold_pct": 20.0,
-        "weekly_capacity_usd": 180.0,    # Reference 100% weekly quota capacity in USD equivalent
+        "capacity_mode": "auto",         # auto (physical lower-bound self-calibrating) | manual
+        "weekly_capacity_usd": 450.0,    # Reference 100% weekly quota capacity ($450 Ultra / $180 Pro)
         "primary_group": "Gemini Models",
-        # Exhaustion action: only "remind" (alert) or "interrupt" (gentle upstream proxy cutoff)
+        # Exhaustion action: only "remind" (alert) or "interrupt" (targeted AI upstream cutoff)
         "enforcement_mode": "remind",    # remind | interrupt
-        # Persisted per-group local ledger
+        # Persisted per-group local ledger + multi-account cycle cache (preserves old account records on switch)
         "ledgers": {},
+        "cycle_cache": {},
         "last_snapshot": None,
         "last_error": "",
         "consecutive_errors": 0,
@@ -76,15 +78,15 @@ def make_default_account(
 
 def default_config() -> dict[str, Any]:
     return {
-        "schema_version": 4,
+        "schema_version": 5,
         "ui": {
             "theme": "light",            # Default Light theme; VS Code Dark+ inverted dark mode
             "port": 18765,
             "proxy_gate_port": 18766,
-            "poll_interval_sec": 60,
-            "active_poll_interval_sec": 45,
-            "local_scan_interval_sec": 4,
-            "activity_grace_sec": 75,
+            "poll_interval_sec": 120,    # Lightweight idle CLI sync (2 min)
+            "active_poll_interval_sec": 60,  # Active CLI sync (1 min); local transcript updates every 5s
+            "local_scan_interval_sec": 5,
+            "activity_grace_sec": 180,
             "sound_alert": True,
             "start_minimized": False,
             "window_width": 980,
@@ -153,14 +155,16 @@ class ConfigStore:
                 return defaults
             prev_schema = int(raw.get("schema_version", 1))
             cfg = _deep_merge(defaults, raw)
-            # Migrate old schema (<4) cleanly to Dual-Source Fusion v2.0
-            if prev_schema < 4:
-                cfg["schema_version"] = 4
+            # Migrate older schemas (<5) cleanly to v2.1 Hybrid Auto-Calibrating Engine
+            if prev_schema < 5:
+                cfg["schema_version"] = 5
                 if prev_schema < 3:
                     cfg["ui"]["theme"] = "light"
                     cfg["launcher"]["auto_launch_antigravity"] = True
                     cfg["launcher"]["use_proxy_gate"] = True
-                cfg["ui"]["local_scan_interval_sec"] = 4
+                cfg["ui"]["local_scan_interval_sec"] = 5
+                cfg["ui"]["active_poll_interval_sec"] = 60
+                cfg["ui"]["poll_interval_sec"] = 120
             if isinstance(raw.get("accounts"), list) and len(raw["accounts"]) > 0:
                 tmpl = make_default_account()
                 normalized: list[dict[str, Any]] = []
@@ -169,15 +173,28 @@ class ConfigStore:
                         item = _deep_merge(tmpl, acct)
                         if item.get("enforcement_mode") not in ("remind", "interrupt"):
                             item["enforcement_mode"] = "remind"
+                        if item.get("capacity_mode") not in ("auto", "manual"):
+                            item["capacity_mode"] = "auto"
                         if prev_schema < 4:
-                            # Reset legacy delta-based ledgers so Dual-Source Fusion initializes cleanly
                             item["ledgers"] = {}
                         elif isinstance(acct.get("ledgers"), dict):
                             item["ledgers"] = copy.deepcopy(acct["ledgers"])
+                        if prev_schema < 5:
+                            if float(item.get("weekly_capacity_usd", 180.0)) == 180.0:
+                                # Upgrade legacy underestimated $180 prior to balanced $450 auto prior
+                                item["weekly_capacity_usd"] = 450.0
+                                item["capacity_mode"] = "auto"
+                            # Force clean calibration re-anchor on first fresh v2.1 official poll
+                            for led in (item.get("ledgers") or {}).values():
+                                if isinstance(led, dict):
+                                    led["cal_anchor_synced"] = False
+                                    led["auto_capacity_usd"] = float(item["weekly_capacity_usd"])
+                        if isinstance(acct.get("cycle_cache"), dict):
+                            item["cycle_cache"] = copy.deepcopy(acct["cycle_cache"])
                         item["last_snapshot"] = copy.deepcopy(acct.get("last_snapshot"))
                         normalized.append(item)
                 cfg["accounts"] = normalized
-            if prev_schema < 4:
+            if prev_schema < 5:
                 self._write_json_atomic(self.config_path, cfg)
             return cfg
         except Exception:

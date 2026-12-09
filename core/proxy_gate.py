@@ -1,12 +1,12 @@
-"""Local outbound HTTP/HTTPS(CONNECT) passthrough proxy gate.
+"""Local outbound HTTP/HTTPS(CONNECT) passthrough proxy gate with targeted AI-domain blocking.
 
-Used for gentle quota interruption WITHOUT closing or modifying Antigravity:
+Inspired by sub2api's upstream isolation:
   - Normal state:  transparently relays traffic to the upstream proxy (e.g. Clash Verge)
-                   or directly to the internet. Zero TLS MITM, zero certificates.
-  - Blocked state: immediately rejects external upstream connections with HTTP 503
-                   and closes active external tunnels so ZERO packets go upstream,
-                   while Antigravity stays open and all existing outputs remain readable.
-  - Localhost / loopback traffic is ALWAYS allowed.
+                   or directly to the internet. Zero TLS MITM, zero certificates, tiny RAM.
+  - Blocked state: ONLY blocks AI model inference upstream hosts (*.googleapis.com,
+                   *antigravity*, *cloudcode*, api.anthropic.com, api.openai.com) with
+                   HTTP 503 and closes active AI tunnels, while keeping localhost,
+                   GitHub, web docs, and Antigravity's open UI completely usable!
 """
 
 from __future__ import annotations
@@ -20,6 +20,23 @@ from typing import Callable
 
 BUFFER_SIZE = 65536
 
+# Only upstream AI inference hosts are blocked when personal weekly quota is exhausted.
+AI_UPSTREAM_SUFFIXES = (
+    ".googleapis.com",
+    "googleapis.com",
+    ".antigravity.google",
+    "antigravity.google",
+    ".anthropic.com",
+    "anthropic.com",
+    ".openai.com",
+    "openai.com",
+)
+AI_UPSTREAM_KEYWORDS = (
+    "antigravity",
+    "cloudcode",
+    "generativelanguage",
+)
+
 
 def _is_loopback_host(host: str) -> bool:
     h = (host or "").strip().strip("[]").lower()
@@ -29,6 +46,20 @@ def _is_loopback_host(host: str) -> bool:
         return ipaddress.ip_address(h).is_loopback
     except ValueError:
         return False
+
+
+def is_ai_upstream_host(host: str) -> bool:
+    """Return True if destination host belongs to AI inference upstreams."""
+    h = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not h or _is_loopback_host(h):
+        return False
+    for suf in AI_UPSTREAM_SUFFIXES:
+        if h == suf.lstrip(".") or h.endswith(suf):
+            return True
+    for kw in AI_UPSTREAM_KEYWORDS:
+        if kw in h:
+            return True
+    return False
 
 
 def _parse_proxy_host_port(proxy_url: str | None) -> tuple[str, int] | None:
@@ -45,7 +76,6 @@ def _parse_proxy_host_port(proxy_url: str | None) -> tuple[str, int] | None:
 
 
 def _read_http_header(sock: socket.socket, max_bytes: int = 65536) -> tuple[bytes, bytes]:
-    """Read until \\r\\n\\r\\n. Returns (header_bytes, leftover_body_bytes)."""
     buf = bytearray()
     while b"\r\n\r\n" not in buf:
         chunk = sock.recv(4096)
@@ -64,7 +94,6 @@ def _read_http_header(sock: socket.socket, max_bytes: int = 65536) -> tuple[byte
 def _parse_host_port_from_authority(authority: str, default_port: int = 443) -> tuple[str, int]:
     s = authority.strip()
     if s.startswith("["):
-        # IPv6 literal [::1]:443
         end = s.find("]")
         host = s[1:end] if end != -1 else s
         rest = s[end + 1 :] if end != -1 else ""
@@ -78,7 +107,7 @@ def _parse_host_port_from_authority(authority: str, default_port: int = 443) -> 
 
 
 class LocalProxyGate:
-    """Lightweight stdlib local proxy that can toggle upstream traffic ON/OFF in <1ms."""
+    """Lightweight stdlib local proxy that selectively blocks AI upstream packets when exhausted."""
 
     def __init__(
         self,
@@ -99,7 +128,8 @@ class LocalProxyGate:
         self._running = False
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
-        self._active_external_sockets: set[socket.socket] = set()
+        self._active_ai_sockets: set[socket.socket] = set()
+        self._seen_any_traffic = False
 
     @property
     def url(self) -> str:
@@ -114,7 +144,8 @@ class LocalProxyGate:
                 "blocked": self._blocked,
                 "reason": self._block_reason,
                 "blocked_requests": self._blocked_count,
-                "active_tunnels": len(self._active_external_sockets) // 2,
+                "active_tunnels": len(self._active_ai_sockets) // 2,
+                "seen_traffic": self._seen_any_traffic,
             }
 
     def is_blocked(self) -> bool:
@@ -128,9 +159,8 @@ class LocalProxyGate:
             self._blocked = bool(blocked)
             self._block_reason = reason if blocked else ""
             if blocked and not was_blocked:
-                # Immediately drop any open external keep-alive/HTTP2 tunnels
-                # so no new requests sneak over an already-established socket.
-                sockets_to_drop = list(self._active_external_sockets)
+                # Immediately sever active AI upstream keep-alive/HTTP2 tunnels only
+                sockets_to_drop = list(self._active_ai_sockets)
 
         for s in sockets_to_drop:
             try:
@@ -161,7 +191,7 @@ class LocalProxyGate:
                 srv.close()
                 raise RuntimeError("无法绑定本地代理闸门端口")
             srv.listen(128)
-            srv.settimeout(0.6)
+            srv.settimeout(0.8)
             self._server_sock = srv
             self._running = True
             self._accept_thread = threading.Thread(
@@ -175,7 +205,7 @@ class LocalProxyGate:
             self._running = False
             srv = self._server_sock
             self._server_sock = None
-            socks = list(self._active_external_sockets)
+            socks = list(self._active_ai_sockets)
         if srv:
             try:
                 srv.close()
@@ -202,19 +232,21 @@ class LocalProxyGate:
                 break
             threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
 
-    def _register_external(self, *socks: socket.socket) -> None:
+    def _register_ai(self, *socks: socket.socket) -> None:
         with self._lock:
+            self._seen_any_traffic = True
             for s in socks:
-                self._active_external_sockets.add(s)
+                self._active_ai_sockets.add(s)
 
-    def _unregister_external(self, *socks: socket.socket) -> None:
+    def _unregister_ai(self, *socks: socket.socket) -> None:
         with self._lock:
             for s in socks:
-                self._active_external_sockets.discard(s)
+                self._active_ai_sockets.discard(s)
 
     def _send_blocked_response(self, client: socket.socket) -> None:
         with self._lock:
             self._blocked_count += 1
+            self._seen_any_traffic = True
             reason = self._block_reason or "Personal weekly quota exhausted"
         body = f"Antigravity Quota Guard: {reason}\n".encode("utf-8")
         resp = (
@@ -230,15 +262,15 @@ class LocalProxyGate:
         except Exception:
             pass
 
-    def _relay(self, s1: socket.socket, s2: socket.socket, is_external: bool) -> None:
-        if is_external:
-            self._register_external(s1, s2)
+    def _relay(self, s1: socket.socket, s2: socket.socket, is_ai: bool) -> None:
+        if is_ai:
+            self._register_ai(s1, s2)
         try:
             s1.setblocking(False)
             s2.setblocking(False)
             pair = [s1, s2]
             while self._running:
-                if is_external and self.is_blocked():
+                if is_ai and self.is_blocked():
                     break
                 try:
                     readable, _, errored = select.select(pair, [], pair, 1.0)
@@ -263,8 +295,8 @@ class LocalProxyGate:
                     except OSError:
                         return
         finally:
-            if is_external:
-                self._unregister_external(s1, s2)
+            if is_ai:
+                self._unregister_ai(s1, s2)
 
     def _handle_client(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
@@ -280,7 +312,6 @@ class LocalProxyGate:
                 return
             method, target = parts[0].upper(), parts[1]
 
-            # Determine destination host/port
             if method == "CONNECT":
                 dest_host, dest_port = _parse_host_port_from_authority(target, 443)
             else:
@@ -289,7 +320,6 @@ class LocalProxyGate:
                     dest_host = parsed.hostname
                     dest_port = parsed.port or (443 if parsed.scheme == "https" else 80)
                 else:
-                    # Extract Host header
                     dest_host, dest_port = "", 80
                     for line in header.split(b"\r\n")[1:]:
                         if line.lower().startswith(b"host:"):
@@ -299,7 +329,9 @@ class LocalProxyGate:
                             break
 
             is_local = _is_loopback_host(dest_host)
-            if not is_local and self.is_blocked():
+            is_ai = is_ai_upstream_host(dest_host)
+
+            if is_ai and self.is_blocked():
                 self._send_blocked_response(client)
                 return
 
@@ -308,14 +340,12 @@ class LocalProxyGate:
                 up_proxy = None
 
             if up_proxy is not None:
-                # Chain transparently to upstream HTTP proxy (e.g. Clash Verge mixed-port)
                 upstream = socket.create_connection(up_proxy, timeout=15.0)
                 upstream.sendall(header)
                 if leftover:
                     upstream.sendall(leftover)
-                self._relay(client, upstream, is_external=not is_local)
+                self._relay(client, upstream, is_ai=is_ai)
             else:
-                # Direct connection
                 if not dest_host:
                     return
                 upstream = socket.create_connection((dest_host, dest_port), timeout=15.0)
@@ -324,7 +354,6 @@ class LocalProxyGate:
                     if leftover:
                         upstream.sendall(leftover)
                 else:
-                    # Rewrite absolute-form URL to origin-form for direct HTTP server
                     parsed = urllib.parse.urlsplit(target)
                     rel_path = parsed.path or "/"
                     if parsed.query:
@@ -335,7 +364,7 @@ class LocalProxyGate:
                     upstream.sendall(rebuilt)
                     if leftover:
                         upstream.sendall(leftover)
-                self._relay(client, upstream, is_external=not is_local)
+                self._relay(client, upstream, is_ai=is_ai)
         except Exception:
             try:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")

@@ -515,14 +515,19 @@
 
     <div class="field" style="margin-top:10px">
       <div class="field-hdr">
-        <span>账号 100% 周容量参考基准（等效美元 $）</span>
+        <span>账号 100% 周容量校准（等效美元 $）</span>
         <span id="capSuggestWrap" style="display:none">
           <button class="btn btn-sm" id="btnApplySuggestedCap" style="padding:1px 7px;font-size:11px">采用实测</button>
         </span>
       </div>
+      <div class="seg-row" id="capPresetRow" style="margin-bottom:6px">
+        <button class="seg" data-mode="auto" data-val="450">自动校准</button>
+        <button class="seg" data-mode="manual" data-val="180">Pro ($180)</button>
+        <button class="seg" data-mode="manual" data-val="480">Ultra ($480)</button>
+      </div>
       <div class="row">
-        <input type="number" class="inp num" id="setWeeklyCapUsd" min="10" max="5000" step="5" value="180" style="width:120px" />
-        <span style="font-size:11.5px;color:var(--text-2)">同套餐家庭成员填一致即可（默认 180，1人独享自动直读官方）</span>
+        <input type="number" class="inp num" id="setWeeklyCapUsd" min="10" max="5000" step="10" value="450" style="width:110px" />
+        <span style="font-size:11.5px;color:var(--text-2)" id="capEffHint">自动按官方净降幅防高估校正（1人独享直读官方）</span>
       </div>
     </div>
 
@@ -740,7 +745,9 @@ function render() {
     const p = a.primary;
     const pct = p ? `${p.local_available_pct.toFixed(1)}%` : "--%";
     const st = p ? p.status : "neutral";
-    const sub = p ? `${a.member_count}人 · 周剩 ${p.weekly_remaining_pct.toFixed(1)}%` : `${a.member_count}人 · 待同步`;
+    const sub = p
+      ? `${a.member_count}人 · 周剩 ${p.weekly_remaining_pct.toFixed(1)}%${(!a.is_active && a.provider_type === "agy_default") ? " · 已缓存" : ""}`
+      : `${a.member_count}人 · 待同步`;
     const delBtn = accts.length > 1
       ? `<button class="acct-del" title="删除此账号卡片" onclick="event.stopPropagation();delAcct('${a.id}','${esc(a.name)}')">×</button>`
       : "";
@@ -845,9 +852,9 @@ function render() {
       pill.style.display = "flex";
       $("gatePortBadge").textContent = gate.port ? `127.0.0.1:${gate.port}` : "未启动";
       if (gate.blocked) {
-        $("gateStatusText").textContent = "🛡️ 断流生效中：已停止向上游发包";
+        $("gateStatusText").textContent = "🛡️ 断流生效中：仅停发 AI 上游包，网页/输出正常";
       } else if (gate.antigravity_attached) {
-        $("gateStatusText").textContent = "✅ 已接入断流闸门（当前放行中）";
+        $("gateStatusText").textContent = "✅ 已接入 AI 精准断流闸门（当前放行中）";
       } else {
         $("gateStatusText").textContent = "ℹ️ 下次由本程序启动 Antigravity 后自动接入断流";
       }
@@ -954,7 +961,16 @@ $("btnSettings").onclick = () => {
   const l = state.launcher || {}, p = state.proxy || {}, u = state.ui || {}, cc = state.ccswitch || {};
   const acct = getActive();
   const grp = getGroup(acct);
-  $("setWeeklyCapUsd").value = (acct && acct.weekly_capacity_usd) || 180;
+  const cMode = (acct && acct.capacity_mode) || "auto";
+  const cVal = (grp && grp.effective_capacity_usd) || (acct && acct.weekly_capacity_usd) || 450;
+  $("setWeeklyCapUsd").value = cVal;
+  $("setWeeklyCapUsd").dataset.mode = cMode;
+  document.querySelectorAll("#capPresetRow .seg").forEach((el) => {
+    el.classList.toggle("active", el.dataset.mode === cMode && (cMode === "auto" || Number(el.dataset.val) === Number(cVal)));
+  });
+  $("capEffHint").textContent = cMode === "auto"
+    ? `当前自动生效 $${cVal}（随官方真实降幅自动防高估校正）`
+    : `当前手动锁定 $${cVal}（同套餐成员填一致即可）`;
   if (grp && grp.suggested_capacity_usd) {
     $("capSuggestWrap").style.display = "inline";
     $("btnApplySuggestedCap").textContent = `采用实测 ~$${grp.suggested_capacity_usd}`;
@@ -981,19 +997,36 @@ $("btnSettings").onclick = () => {
 $("setProxyMode").onchange = (e) => { $("customProxyWrap").style.display = e.target.value === "custom" ? "block" : "none"; };
 ["togAutoLaunch", "togUseGate", "togStartMin", "togSound"].forEach((id) => { $(id).onclick = () => $(id).classList.toggle("on"); });
 
+document.querySelectorAll("#capPresetRow .seg").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll("#capPresetRow .seg").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    $("setWeeklyCapUsd").value = b.dataset.val;
+    $("setWeeklyCapUsd").dataset.mode = b.dataset.mode;
+  };
+});
+$("setWeeklyCapUsd").oninput = () => {
+  $("setWeeklyCapUsd").dataset.mode = "manual";
+  document.querySelectorAll("#capPresetRow .seg").forEach((x) => x.classList.remove("active"));
+};
+
 $("btnApplySuggestedCap").onclick = () => {
   const v = Number($("btnApplySuggestedCap").dataset.val);
-  if (v >= 10) $("setWeeklyCapUsd").value = v;
+  if (v >= 10) {
+    $("setWeeklyCapUsd").value = v;
+    $("setWeeklyCapUsd").dataset.mode = "auto";
+  }
 };
 
 $("btnSaveSettings").onclick = async () => {
   try {
     const acct = getActive();
-    const capUsd = Math.max(10, Math.min(5000, Number($("setWeeklyCapUsd").value) || 180));
+    const capUsd = Math.max(10, Math.min(5000, Number($("setWeeklyCapUsd").value) || 450));
+    const capMode = $("setWeeklyCapUsd").dataset.mode === "manual" ? "manual" : "auto";
     if (acct) {
       await api(`/api/accounts/${acct.id}`, {
         method: "PUT",
-        body: JSON.stringify({ weekly_capacity_usd: capUsd }),
+        body: JSON.stringify({ weekly_capacity_usd: capUsd, capacity_mode: capMode }),
       });
     }
     state = await api("/api/settings", {
@@ -1111,7 +1144,12 @@ $("btnConfirmAdd").onclick = async () => {
 };
 
 fetchState();
-setInterval(fetchState, 5000);
+setInterval(() => {
+  if (!document.hidden) fetchState();
+}, 6000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) fetchState();
+});
 </script>
 </body>
 </html>

@@ -1,18 +1,11 @@
-"""Incremental read-only scanner for Antigravity's native local `transcript_full.jsonl` logs.
+"""Lightweight incremental read-only scanner for Antigravity's native `transcript_full.jsonl` logs.
 
-Antigravity Desktop / IDE / CLI natively record every model invocation's exact token counts
-(model, input_tokens, output_tokens, cache_read_tokens, created_at) to:
-  ~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/brain/<id>/.system_generated/logs/transcript_full.jsonl
-
-Per Antigravity's official quota description:
-  "Quota is consumed proportionally to the cost of the tokens."
-
-Reading these local logs directly (zero proxy, zero CC Switch dependency, zero Antigravity
-modification) gives us:
-  - 100% physical isolation of THIS PC's usage from other family members sharing the account
-  - Zero missed consumption even when Quota Guard was closed while using Antigravity
-  - Zero phantom drift from Google backend multi-shard cache oscillations
-  - Near-instant (<5s) local usage updates after every prompt without waiting for CLI polls
+Optimizations for minimal CPU/RAM footprint:
+  - Skips files whose mtime is older than 14 days (never reads stale history).
+  - Seeks directly to the previous byte offset and parses only newly appended lines.
+  - Prunes in-memory events older than 14 days so RAM stays well under 1 MB.
+  - Tracks both uncached (input + output) and cache_read costs separately for accurate
+    calibration against Google's official weekly quota.
 """
 
 from __future__ import annotations
@@ -25,8 +18,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Reference USD pricing per 1M tokens: (input, output, cache_read)
-# Matches public Gemini / Claude reference pricing used by CC Switch for Antigravity models.
 MODEL_PRICING_PER_M: list[tuple[str, tuple[float, float, float]]] = [
     ("gemini-4-carbon", (4.0, 20.0, 0.20)),
     ("gemini-4-argon", (4.0, 20.0, 0.20)),
@@ -60,6 +51,7 @@ MODEL_PRICING_PER_M: list[tuple[str, tuple[float, float, float]]] = [
 
 GEMINI_GROUP = "Gemini Models"
 THIRD_PARTY_GROUP = "Claude and GPT models"
+RETENTION_SECONDS = 14 * 86400.0
 
 
 def classify_model_group(model_name: str) -> str:
@@ -69,13 +61,14 @@ def classify_model_group(model_name: str) -> str:
     return GEMINI_GROUP
 
 
-def estimate_turn_cost_usd(
+def estimate_turn_cost_parts_usd(
     model_name: str,
     input_tokens: int,
     output_tokens: int,
     cache_read_tokens: int,
     thinking_tokens: int = 0,
-) -> float:
+) -> tuple[float, float]:
+    """Return (uncached_usd, cache_usd) for a single model invocation."""
     m = (model_name or "").strip().lower()
     rates = (3.0, 15.0, 0.30) if classify_model_group(m) == THIRD_PARTY_GROUP else (3.0, 15.0, 0.15)
     for prefix, r in MODEL_PRICING_PER_M:
@@ -84,7 +77,20 @@ def estimate_turn_cost_usd(
             break
     in_r, out_r, cache_r = rates
     eff_out = max(0, output_tokens) + max(0, thinking_tokens)
-    return (max(0, input_tokens) * in_r + eff_out * out_r + max(0, cache_read_tokens) * cache_r) / 1_000_000.0
+    uncached = (max(0, input_tokens) * in_r + eff_out * out_r) / 1_000_000.0
+    cached = (max(0, cache_read_tokens) * cache_r) / 1_000_000.0
+    return uncached, cached
+
+
+def estimate_turn_cost_usd(
+    model_name: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_read_tokens: int,
+    thinking_tokens: int = 0,
+) -> float:
+    u, c = estimate_turn_cost_parts_usd(model_name, input_tokens, output_tokens, cache_read_tokens, thinking_tokens)
+    return u + c
 
 
 def _parse_ts(ts_str: str) -> float | None:
@@ -106,11 +112,15 @@ def _parse_ts(ts_str: str) -> float | None:
 class UsageEvent:
     ts: float
     group: str
-    model: str
     input_tokens: int
     output_tokens: int
     cache_read_tokens: int
-    cost_usd: float
+    uncached_usd: float
+    cache_usd: float
+
+    @property
+    def cost_usd(self) -> float:
+        return self.uncached_usd + self.cache_usd
 
 
 @dataclass
@@ -123,10 +133,11 @@ class _FileState:
 
 
 class TranscriptLedger:
-    """Thread-safe incremental scanner over local Antigravity `transcript_full.jsonl` files."""
+    """Thread-safe, low-memory incremental scanner over local Antigravity `transcript_full.jsonl` files."""
 
-    def __init__(self, user_home: Path | None = None) -> None:
+    def __init__(self, user_home: Path | None = None, retention_sec: float = RETENTION_SECONDS) -> None:
         self.user_home = user_home or Path.home()
+        self.retention_sec = retention_sec
         self._lock = threading.RLock()
         self._files: dict[str, _FileState] = {}
         self._last_scan_ts: float = 0.0
@@ -145,12 +156,10 @@ class TranscriptLedger:
                 continue
         return found
 
-    def scan_incremental(self, min_interval_sec: float = 0.0) -> int:
-        """Incrementally parse any newly appended lines across local transcript_full.jsonl files.
+    def scan_incremental(self, min_interval_sec: float = 0.0, now_ts: float | None = None) -> int:
+        now = now_ts if now_ts is not None else time.time()
+        cutoff = now - self.retention_sec if self.retention_sec > 0 else 0.0
 
-        Returns number of newly parsed usage events.
-        """
-        now = time.time()
         with self._lock:
             if min_interval_sec > 0 and (now - self._last_scan_ts) < min_interval_sec:
                 return 0
@@ -159,12 +168,16 @@ class TranscriptLedger:
             new_count = 0
             current_paths: set[str] = set()
             for fp in self._discover_files():
-                key = str(fp)
-                current_paths.add(key)
                 try:
                     st = fp.stat()
                 except OSError:
                     continue
+                # Skip untouched old conversation files (>14 days old) completely
+                if cutoff > 0 and st.st_mtime < cutoff:
+                    continue
+
+                key = str(fp)
+                current_paths.add(key)
 
                 fstate = self._files.get(key)
                 if fstate is not None and fstate.size == st.st_size and abs(fstate.mtime - st.st_mtime) < 0.001:
@@ -179,11 +192,9 @@ class TranscriptLedger:
                     with fp.open("rb") as f:
                         f.seek(fstate.offset)
                         raw_chunk = f.read()
-                        new_offset = f.tell()
                 except OSError:
                     continue
 
-                # Only consume complete newline-terminated lines so we never break on a half-written JSON line
                 last_nl = raw_chunk.rfind(b"\n")
                 if last_nl == -1:
                     continue
@@ -208,7 +219,7 @@ class TranscriptLedger:
                         fstate.seen_steps.add(step_idx)
 
                     ts = _parse_ts(str(obj.get("created_at") or ""))
-                    if ts is None:
+                    if ts is None or (cutoff > 0 and ts < cutoff):
                         continue
                     inp = int(obj.get("input_tokens") or 0)
                     outp = int(obj.get("output_tokens") or 0)
@@ -218,21 +229,21 @@ class TranscriptLedger:
                         continue
                     model = str(obj.get("model") or "")
                     grp = classify_model_group(model)
-                    usd = estimate_turn_cost_usd(model, inp, outp, cache, thinking)
+                    u_usd, c_usd = estimate_turn_cost_parts_usd(model, inp, outp, cache, thinking)
                     fstate.events.append(
                         UsageEvent(
                             ts=ts,
                             group=grp,
-                            model=model,
                             input_tokens=inp,
                             output_tokens=outp + thinking,
                             cache_read_tokens=cache,
-                            cost_usd=usd,
+                            uncached_usd=u_usd,
+                            cache_usd=c_usd,
                         )
                     )
                     new_count += 1
 
-            # Drop removed files from cache
+            # Drop removed or expired files from memory
             for old_key in list(self._files.keys()):
                 if old_key not in current_paths:
                     self._files.pop(old_key, None)
@@ -249,6 +260,8 @@ class TranscriptLedger:
         if not windows:
             return {
                 "cost_usd": 0.0,
+                "uncached_usd": 0.0,
+                "cache_usd": 0.0,
                 "requests": 0,
                 "input_tokens": 0,
                 "output_tokens": 0,
@@ -256,7 +269,8 @@ class TranscriptLedger:
                 "last_event_ts": 0.0,
             }
 
-        cost_usd = 0.0
+        uncached_usd = 0.0
+        cache_usd = 0.0
         requests = 0
         inp_total = 0
         out_total = 0
@@ -277,7 +291,8 @@ class TranscriptLedger:
                             break
                     if not matched:
                         continue
-                    cost_usd += ev.cost_usd
+                    uncached_usd += ev.uncached_usd
+                    cache_usd += ev.cache_usd
                     requests += 1
                     inp_total += ev.input_tokens
                     out_total += ev.output_tokens
@@ -286,7 +301,9 @@ class TranscriptLedger:
                         last_ts = ev.ts
 
         return {
-            "cost_usd": round(cost_usd, 4),
+            "cost_usd": round(uncached_usd + cache_usd, 4),
+            "uncached_usd": round(uncached_usd, 4),
+            "cache_usd": round(cache_usd, 4),
             "requests": requests,
             "input_tokens": inp_total,
             "output_tokens": out_total,
