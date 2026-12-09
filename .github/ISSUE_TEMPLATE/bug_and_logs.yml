@@ -1,0 +1,41 @@
+name: 🐛 报错反馈 / 上传诊断日志
+description: 上传脱敏诊断包 (.zip) 或报错日志，方便快速定位并修复问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 30 秒提交诊断日志（已自动脱敏）
+        1. 打开额度管家右上角 **`⚙ 设置`** → 底部「使用记录与诊断日志」；
+        2. 点击 **`📋 复制脱敏摘要`** 并粘贴到下方；
+        3. 点击 **`📦 导出脱敏诊断包 (.zip)`**，将生成的 `aqg-diagnostics-*.zip` **直接拖拽到下方附件框中**即可（自动隐藏用户名、路径、邮箱与对话内容）。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 现象描述
+      description: 简单描述遇到的问题、报错提示或复现步骤
+      placeholder: 例如：点击刷新提示超时 / 断流模式未生效 / 切换账号后数值异常...
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary_and_zip
+    attributes:
+      label: 脱敏诊断摘要 & 诊断包附件（可直接拖拽 .zip 到这里）
+      description: 粘贴「复制脱敏摘要」的内容，并直接拖入 `aqg-diagnostics-*.zip`
+      placeholder: |
+        在此粘贴「📋 复制脱敏摘要」的输出...
+
+        并将 `aqg-diagnostics-*.zip` 直接拖入此文本框上传。
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已确认上传内容是通过软件「导出脱敏诊断包 / 复制脱敏摘要」生成，不包含个人密钥或敏感信息
+          required: true

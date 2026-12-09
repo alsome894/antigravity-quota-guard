@@ -561,6 +561,21 @@
       </div>
     </div>
 
+    <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+      <div class="field-hdr">
+        <span>📋 使用记录与诊断日志（便于排查报错与校准修正）</span>
+        <span class="mono" style="font-size:11px;color:var(--muted)" id="diagStatsLbl">--</span>
+      </div>
+      <div class="row" style="flex-wrap:wrap;gap:6px">
+        <button class="btn btn-sm" id="btnExportDiagZip">📦 导出脱敏诊断包 (.zip)</button>
+        <button class="btn btn-sm" id="btnCopyDiagMd">📋 复制脱敏摘要</button>
+        <button class="btn btn-sm" id="btnOpenLogsDir">📂 打开日志目录</button>
+      </div>
+      <div style="font-size:11px;color:var(--muted);margin-top:5px">
+        已自动脱敏（移除用户名、本地路径、邮箱、密钥与对话内容），可直接拖入仓库 GitHub Issues 上传。
+      </div>
+    </div>
+
     <div class="modal-foot">
       <span class="badge b-neutral mono" id="setEffProxy" style="margin-right:auto">上游代理: --</span>
       <button class="btn btn-primary" id="btnSaveSettings">保存设置</button>
@@ -991,6 +1006,11 @@ $("btnSettings").onclick = () => {
   $("loginCompatHint").innerHTML =
     `<strong>多登录方式兼容：</strong>直接调用官方 <code>agy</code> 接口，<strong>同时兼容直接登录与 CC Switch 切号</strong>` +
     (cc.installed ? `（已检测到本机 CC Switch${cc.current_agy_name ? `，当前账号：${esc(cc.current_agy_name)}` : ""}）。` : "。");
+  $("diagStatsLbl").textContent = "加载中...";
+  api("/api/diagnostics/info").then((d) => {
+    const errPart = d.recent_error_count > 0 ? ` · 近期异常 ${d.recent_error_count}` : "";
+    $("diagStatsLbl").textContent = `${d.usage_events || 0} 条记录 · ${d.total_kb || 0} KB${errPart}`;
+  }).catch(() => { $("diagStatsLbl").textContent = "日志就绪"; });
   openModal("settingsModal");
 };
 
@@ -1060,6 +1080,41 @@ $("btnCreateShortcut").onclick = async () => {
     if (r.ok) toast("已在桌面创建无黑框快捷方式（未覆盖原快捷方式）");
     else toast(r.error || "创建失败", true);
   } catch (e) { toast(e.message, true); }
+};
+
+$("btnExportDiagZip").onclick = () => {
+  const a = document.createElement("a");
+  a.href = `/api/diagnostics/export?t=${Date.now()}`;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  toast("已开始导出脱敏诊断包 (.zip)，可直接拖入 GitHub Issue 上传");
+};
+
+$("btnCopyDiagMd").onclick = async () => {
+  try {
+    const r = await api("/api/diagnostics/summary");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(r.summary || "");
+      toast("已复制脱敏诊断摘要，可直接粘贴到 GitHub Issue");
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = r.summary || "";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+      toast("已复制脱敏诊断摘要");
+    }
+  } catch (e) { toast(e.message || "复制失败", true); }
+};
+
+$("btnOpenLogsDir").onclick = async () => {
+  try {
+    const r = await api("/api/diagnostics/open-logs", { method: "POST", body: "{}" });
+    if (r.ok) toast("已打开本地日志目录");
+  } catch (e) { toast(e.message || "打开失败", true); }
 };
 
 document.querySelectorAll("#segMembers .seg").forEach((b) => { b.onclick = () => patchAcct({ member_count: Number(b.dataset.n) }); });

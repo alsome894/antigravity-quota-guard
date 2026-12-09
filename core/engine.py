@@ -456,6 +456,7 @@ class QuotaEngine:
         on_state_change: Callable[[dict[str, Any]], None] | None = None,
         on_alert: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
         user_home: Path | None = None,
+        diagnostics: Any = None,
     ) -> None:
         self.store = store
         self.user_home = user_home or Path.home()
@@ -463,6 +464,7 @@ class QuotaEngine:
         self._profile_transcripts: dict[str, TranscriptLedger] = {}
         self.on_state_change = on_state_change
         self.on_alert = on_alert
+        self.diagnostics = diagnostics
 
         self._lock = threading.RLock()
         self._poll_lock = threading.Lock()
@@ -660,6 +662,9 @@ class QuotaEngine:
                 mutable_cfg["active_account_id"] = other["id"]
                 _reopen_windows(other.get("ledgers") or {}, now_ts)
                 self._switch_hint = f"已自动识别账号切换至「{other['name']}」，原账号记录已安全缓存。"
+                if self.diagnostics is not None:
+                    self.diagnostics.info("engine", "Auto-switched to matched card", from_id=polled_acct["id"], to_id=other["id"])
+                    self.diagnostics.record_usage("switch", kind="auto_card", from_id=polled_acct["id"], to_id=other["id"], reset_time=new_key)
                 return other
 
         # Case 2: Different account on the same single card (not a normal +7d weekly rollover)
@@ -687,6 +692,9 @@ class QuotaEngine:
                 _reopen_windows(restored_ledgers, now_ts)
                 polled_acct["ledgers"] = restored_ledgers
                 self._switch_hint = "检测到切回历史账号，已自动恢复并复用该账号此前的本周使用记录。"
+                if self.diagnostics is not None:
+                    self.diagnostics.info("engine", "Restored cached account ledger", account_id=polled_acct["id"], reset_time=new_key)
+                    self.diagnostics.record_usage("switch", kind="cache_restore", account_id=polled_acct["id"], old_reset=old_key, new_reset=new_key)
             else:
                 # Brand-new account switched into mid-session: seed tracking_windows at now_ts
                 # so earlier transcript_full.jsonl entries from the previous account NEVER leak in!
@@ -715,6 +723,9 @@ class QuotaEngine:
                     }
                 polled_acct["ledgers"] = fresh_ledgers
                 self._switch_hint = "检测到切换至新账号，已缓存旧账号记录并为新账号独立起算。"
+                if self.diagnostics is not None:
+                    self.diagnostics.info("engine", "Cached old account and started fresh ledger", account_id=polled_acct["id"], reset_time=new_key)
+                    self.diagnostics.record_usage("switch", kind="cache_new", account_id=polled_acct["id"], old_reset=old_key, new_reset=new_key)
 
         return polled_acct
 
@@ -784,6 +795,7 @@ class QuotaEngine:
             now_ts = time.time()
             self._last_cli_poll_ts = now_ts
             pending_alerts: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            diag_events: list[tuple[str, dict[str, Any]]] = []
 
             def _apply_updates(mutable_cfg: dict[str, Any]) -> None:
                 for polled_id, (snap, err) in results.items():
@@ -794,6 +806,16 @@ class QuotaEngine:
                         acct["last_poll_ts"] = now_ts
                         acct["consecutive_errors"] = int(acct.get("consecutive_errors", 0)) + 1
                         acct["last_error"] = err
+                        diag_events.append(
+                            (
+                                "poll_error",
+                                {
+                                    "account_id": polled_id,
+                                    "consecutive_errors": acct["consecutive_errors"],
+                                    "error": err,
+                                },
+                            )
+                        )
                         continue
                     if snap is None:
                         continue
@@ -816,10 +838,12 @@ class QuotaEngine:
 
                     for g in snap_dict.get("groups") or []:
                         gname = g.get("name", "")
-                        new_ledger, metrics, _ = evaluate_group_dual_source(
+                        prev_led = ledgers.get(gname)
+                        prev_auto_cap = float(prev_led.get("auto_capacity_usd", 0.0)) if isinstance(prev_led, dict) else 0.0
+                        new_ledger, metrics, rolled_over = evaluate_group_dual_source(
                             account=target_acct,
                             group_dict=g,
-                            ledger=ledgers.get(gname),
+                            ledger=prev_led,
                             transcript_ledger=tl,
                             is_active_account=is_acct_active,
                             now_ts=now_ts,
@@ -828,14 +852,76 @@ class QuotaEngine:
                         )
                         ledgers[gname] = new_ledger
                         group_metrics.append(metrics)
+                        if rolled_over:
+                            diag_events.append(
+                                (
+                                    "rollover",
+                                    {
+                                        "account_id": target_acct["id"],
+                                        "group": gname,
+                                        "reset_time": metrics.get("weekly_reset_time", ""),
+                                        "weekly_rem_pct": metrics.get("weekly_remaining_pct"),
+                                    },
+                                )
+                            )
+                        new_auto_cap = float(new_ledger.get("auto_capacity_usd", 0.0))
+                        if prev_auto_cap > 0 and new_auto_cap > prev_auto_cap + 0.5:
+                            diag_events.append(
+                                (
+                                    "calibrate",
+                                    {
+                                        "account_id": target_acct["id"],
+                                        "group": gname,
+                                        "prev_cap_usd": prev_auto_cap,
+                                        "new_cap_usd": new_auto_cap,
+                                        "weekly_rem_pct": metrics.get("weekly_remaining_pct"),
+                                        "local_cost_usd": metrics.get("local_cost_usd"),
+                                    },
+                                )
+                            )
 
                     primary = self._pick_primary_metric(target_acct, group_metrics)
                     self._computed[target_acct["id"]] = {"groups": group_metrics, "primary": primary}
                     if primary is not None:
                         pending_alerts.append((copy.deepcopy(target_acct), copy.deepcopy(primary)))
+                        diag_events.append(
+                            (
+                                "poll",
+                                {
+                                    "account_id": target_acct["id"],
+                                    "group": primary.get("group_name"),
+                                    "weekly_rem_pct": primary.get("weekly_remaining_pct"),
+                                    "five_h_rem_pct": primary.get("five_h_remaining_pct"),
+                                    "my_used_pct": primary.get("my_used_pct"),
+                                    "others_used_pct": primary.get("others_used_pct"),
+                                    "local_avail_pct": primary.get("local_available_pct"),
+                                    "local_cost_usd": primary.get("local_cost_usd"),
+                                    "local_uncached_usd": primary.get("local_uncached_usd"),
+                                    "local_cache_usd": primary.get("local_cache_usd"),
+                                    "local_requests": primary.get("local_requests"),
+                                    "effective_cap_usd": primary.get("effective_capacity_usd"),
+                                    "suggested_cap_usd": primary.get("suggested_capacity_usd"),
+                                    "capacity_mode": primary.get("capacity_mode"),
+                                    "status": primary.get("status"),
+                                    "is_sprint": primary.get("is_sprint"),
+                                    "member_count": target_acct.get("member_count"),
+                                    "reserve_buffer_pct": target_acct.get("reserve_buffer_pct"),
+                                },
+                            )
+                        )
 
             self.store.update_config(_apply_updates)
             self._recompute_from_cache()
+
+            if self.diagnostics is not None:
+                for ev_type, payload in diag_events:
+                    self.diagnostics.record_usage(ev_type, **payload)
+                    if ev_type == "poll_error":
+                        self.diagnostics.error("poll", str(payload.get("error", "")), account_id=payload.get("account_id"), consecutive=payload.get("consecutive_errors"))
+                    elif ev_type == "calibrate":
+                        self.diagnostics.info("calibrate", "Auto-calibrated weekly capacity lower bound", **payload)
+                    elif ev_type == "rollover":
+                        self.diagnostics.info("engine", "Weekly cycle rollover detected", **payload)
 
             if self.on_state_change:
                 try:
@@ -872,6 +958,9 @@ class QuotaEngine:
 
         self.store.update_config(_upd)
         self._switch_hint = ""
+        if self.diagnostics is not None:
+            self.diagnostics.info("engine", "Manual active account switch", to_id=new_account_id)
+            self.diagnostics.record_usage("switch", kind="manual", to_id=new_account_id)
         return self.recompute_and_notify()
 
     @staticmethod
@@ -965,6 +1054,9 @@ class QuotaEngine:
                 break
 
         self.store.update_config(_upd)
+        if self.diagnostics is not None:
+            self.diagnostics.info("calibrate", "Manual usage calibration", account_id=account_id, group=group_name, target_pct=target)
+            self.diagnostics.record_usage("manual_cal", account_id=account_id, group=group_name, target_pct=target)
         return self.recompute_and_notify()
 
     def reset_local_ledger(self, account_id: str, group_name: str | None = None) -> dict[str, Any]:
@@ -985,6 +1077,9 @@ class QuotaEngine:
                 break
 
         self.store.update_config(_upd)
+        if self.diagnostics is not None:
+            self.diagnostics.info("calibrate", "Reset local ledger", account_id=account_id, group=group_name or "all")
+            self.diagnostics.record_usage("reset_ledger", account_id=account_id, group=group_name or "all")
         return self.recompute_and_notify()
 
     def get_dashboard_state(self) -> dict[str, Any]:

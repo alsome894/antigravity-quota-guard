@@ -11,15 +11,18 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from core.config import APP_NAME, APP_VERSION, BUNDLE_DIR, DATA_DIR, ROOT_DIR, ConfigStore, make_default_account
+from core.config import APP_NAME, APP_VERSION, BUNDLE_DIR, DATA_DIR, IS_FROZEN, ROOT_DIR, ConfigStore, make_default_account
+from core.diagnostics import DiagnosticLogger
 from core.enforcer import ExternalEnforcer
 from core.engine import QuotaEngine
 from core.launcher import create_combined_desktop_shortcut, launch_antigravity_official
@@ -109,6 +112,7 @@ class QuotaGuardApp:
         gate_port_override: int | None = None,
     ) -> None:
         self.store = ConfigStore()
+        self.diagnostics = DiagnosticLogger(self.store.data_dir / "logs")
         self.headless = headless
         cfg = self.store.get_config()
         ui_cfg = cfg.get("ui") or {}
@@ -140,12 +144,14 @@ class QuotaGuardApp:
             notify_balloon=self._tray_balloon,
             on_open_dashboard=self.open_ui,
             sound_enabled_fn=lambda: bool((self.store.get_config().get("ui") or {}).get("sound_alert", True)),
+            diagnostics=self.diagnostics,
         )
 
         self.engine = QuotaEngine(
             self.store,
             on_state_change=self._on_state_change,
             on_alert=self.enforcer.handle_alert,
+            diagnostics=self.diagnostics,
         )
 
     def _resolve_upstream_proxy(self) -> str | None:
@@ -269,9 +275,32 @@ class QuotaGuardApp:
                         )
                     elif path == "/api/state":
                         self._send_json(app.get_enriched_state())
+                    elif path == "/api/diagnostics/info":
+                        self._send_json(app.diagnostics.get_stats())
+                    elif path == "/api/diagnostics/summary":
+                        summary = app.diagnostics.build_summary_markdown(
+                            app.get_enriched_state(),
+                            app.store.get_config(),
+                        )
+                        self._send_json({"ok": True, "summary": summary, "stats": app.diagnostics.get_stats()})
+                    elif path == "/api/diagnostics/export":
+                        payload = app.diagnostics.build_diagnostic_zip_bytes(
+                            app.get_enriched_state(),
+                            app.store.get_config(),
+                        )
+                        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                        fname = f"aqg-diagnostics-{stamp}.zip"
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
                     else:
                         self._send_json({"error": "Not found"}, status=404)
                 except Exception as exc:
+                    app.diagnostics.error("http", f"GET {path} failed", exc=exc)
                     self._send_json({"error": str(exc)}, status=500)
 
             def do_POST(self) -> None:
@@ -366,6 +395,14 @@ class QuotaGuardApp:
                         self._send_json({"ok": True})
                         return
 
+                    if path == "/api/diagnostics/open-logs":
+                        log_dir = app.diagnostics.logs_dir
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                        if os.name == "nt":
+                            os.startfile(str(log_dir))  # type: ignore[attr-defined]
+                        self._send_json({"ok": True, "logs_dir": str(log_dir)})
+                        return
+
                     if path == "/api/shutdown":
                         self._send_json({"ok": True})
                         threading.Timer(0.2, app.request_shutdown).start()
@@ -373,6 +410,7 @@ class QuotaGuardApp:
 
                     self._send_json({"error": "Not found"}, status=404)
                 except Exception as exc:
+                    app.diagnostics.error("http", f"POST {path} failed", exc=exc)
                     self._send_json({"error": str(exc)}, status=500)
 
             def do_PUT(self) -> None:
@@ -451,6 +489,16 @@ class QuotaGuardApp:
 
     def run(self, *, open_ui_on_start: bool = True, launch_agy_on_start: bool = False) -> None:
         self.proxy_gate.start()
+        self.diagnostics.info(
+            "app",
+            "Quota Guard started",
+            version=APP_VERSION,
+            frozen=IS_FROZEN,
+            headless=self.headless,
+            port=self.port,
+            proxy_gate_port=self.proxy_gate.port,
+        )
+        self.diagnostics.record_usage("startup", version=APP_VERSION, frozen=IS_FROZEN)
         self.store.write_runtime_lock(self.port, os.getpid())
         self._server = ThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler_class())
         self._server.daemon_threads = True
@@ -479,6 +527,7 @@ class QuotaGuardApp:
         try:
             self._server.serve_forever(poll_interval=0.5)
         finally:
+            self.diagnostics.info("app", "Quota Guard stopping")
             self.engine.stop()
             self.proxy_gate.stop()
             if self.tray:

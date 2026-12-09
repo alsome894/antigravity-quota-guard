@@ -9,10 +9,13 @@ import socket
 import tempfile
 import threading
 import unittest
+import zipfile
+import io
 from datetime import datetime, timezone
 from pathlib import Path
 
 from core.config import ConfigStore, make_default_account
+from core.diagnostics import DiagnosticLogger, sanitize_config, sanitize_text
 from core.enforcer import ExternalEnforcer
 from core.engine import (
     QuotaEngine,
@@ -372,6 +375,108 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
         self.assertEqual(m["status"], "normal")
         self.assertAlmostEqual(m["my_used_pct"], 20.0, places=2)
         self.assertAlmostEqual(m["five_h_remaining_pct"], 0.0, places=2)
+
+    def test_diagnostics_logging_redaction_and_zip_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td) / "logs"
+            diag = DiagnosticLogger(logs_dir=logs_dir)
+
+            # Verify privacy redaction across paths, emails, proxy creds, and tokens
+            dirty = (
+                r"Failed reading C:\Users\AliceReal\.gemini\bin\agy.exe "
+                r"via http://alice:supersecret@127.0.0.1:7897 for alice@example.com "
+                r"token=ghp_1234567890abcdef123456"
+            )
+            cleaned = sanitize_text(dirty)
+            self.assertNotIn("AliceReal", cleaned)
+            self.assertNotIn("supersecret", cleaned)
+            self.assertNotIn("alice@example.com", cleaned)
+            self.assertNotIn("ghp_1234567890", cleaned)
+            self.assertIn("<USER>", cleaned)
+            self.assertIn("<EMAIL>", cleaned)
+            self.assertIn("<TOKEN>", cleaned)
+
+            # Log operational error and usage record
+            diag.info("app", "Started cleanly", port=18765)
+            diag.error("poll", dirty, account_id="acct-default")
+            diag.record_usage(
+                "poll",
+                account_id="acct-default",
+                group=GEMINI_GROUP,
+                weekly_rem_pct=88.5,
+                five_h_rem_pct=94.2,
+                my_used_pct=2.2,
+                local_cost_usd=9.9,
+                effective_cap_usd=450.0,
+                status="normal",
+            )
+
+            stats = diag.get_stats()
+            self.assertEqual(stats["usage_events"], 1)
+            self.assertEqual(stats["recent_error_count"], 1)
+
+            cfg = {
+                "schema_version": 5,
+                "proxy": {"mode": "custom", "custom_url": "http://u:pass@127.0.0.1:7897"},
+                "launcher": {"agy_path": r"C:\Users\AliceReal\.gemini\bin\agy.exe"},
+                "accounts": [
+                    {
+                        "id": "acct-default",
+                        "name": "Alice Personal Family",
+                        "member_count": 5,
+                        "reserve_buffer_pct": 5.0,
+                        "last_error": dirty,
+                        "provider_config": {"ccswitch_name": "AliceWork"},
+                    }
+                ],
+            }
+            safe_cfg = sanitize_config(cfg)
+            self.assertEqual(safe_cfg["accounts"][0]["name"], "Account-1")
+            self.assertEqual(safe_cfg["accounts"][0]["provider_config"]["ccswitch_name"], "CCSwitch-1")
+            self.assertNotIn("AliceReal", json.dumps(safe_cfg))
+            self.assertNotIn("pass@", json.dumps(safe_cfg))
+
+            fake_state = {
+                "accounts": [{"id": "acct-default", "name": "Alice Personal Family"}],
+                "active_account": {
+                    "id": "acct-default",
+                    "name": "Alice Personal Family",
+                    "member_count": 5,
+                    "reserve_buffer_pct": 5.0,
+                    "sprint_hours": 36,
+                    "enforcement_mode": "interrupt",
+                    "primary": {
+                        "group_name": GEMINI_GROUP,
+                        "status": "normal",
+                        "weekly_remaining_pct": 88.5,
+                        "five_h_remaining_pct": 94.2,
+                        "my_used_pct": 2.2,
+                        "others_used_pct": 9.3,
+                        "local_available_pct": 88.4,
+                        "local_cost_usd": 9.9,
+                        "local_requests": 100,
+                        "capacity_mode": "auto",
+                        "effective_capacity_usd": 450.0,
+                        "suggested_capacity_usd": 437.2,
+                    },
+                },
+                "proxy_gate": {"running": True, "blocked": False, "blocked_count": 0},
+            }
+
+            raw_zip = diag.build_diagnostic_zip_bytes(fake_state, cfg)
+            with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+                names = set(zf.namelist())
+                self.assertEqual(
+                    names,
+                    {"summary.md", "config_sanitized.json", "state_sanitized.json", "app.log", "usage_history.jsonl"},
+                )
+                for name in names:
+                    content = zf.read(name).decode("utf-8")
+                    self.assertNotIn("AliceReal", content, f"Leaked username in {name}")
+                    self.assertNotIn("Alice Personal", content, f"Leaked account name in {name}")
+                    self.assertNotIn("alice@example.com", content, f"Leaked email in {name}")
+                    self.assertNotIn("supersecret", content, f"Leaked proxy secret in {name}")
+                    self.assertNotIn("ghp_1234567890", content, f"Leaked token in {name}")
 
 
 if __name__ == "__main__":

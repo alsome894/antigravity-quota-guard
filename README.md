@@ -10,7 +10,8 @@
   - 本地增量扫描 Antigravity 原生对话日志 `transcript_full.jsonl` 精确计算**本机个人消耗**——闲置零误扣、未开程序也能自动补账、多人并发不串账，并基于官方净降幅自动执行物理守恒防高估校准（亦可在设置里选择 Pro / Ultra / 自定义基准）；
 - **多账号无缝切换与记录缓存复用**：切换账号后，旧账号自动冻结不再消耗并持久化缓存其本周使用记录；下次切回旧账号自动恢复复用，不会清零或串账；
 - **温和精准断流中断（不断窗口）**：支持「提醒」和「中断（停发上游包）」两种模式，中断后仅精准拦截发往 AI 模型上游域名的请求，**Antigravity 窗口保持打开，浏览网页、查看已有输出与复制代码均不受影响**；
-- **极致轻量低占用**：后台仅以 5 秒轻量文件 `stat` 增量扫描（稳态耗时 `< 4ms`，CPU 近乎 `0%`，内存约 `38 MB`），窗口最小化后自动暂停前端轮询。
+- **极致轻量低占用**：后台仅以 5 秒轻量文件 `stat` 增量扫描（稳态耗时 `< 4ms`，CPU 近乎 `0%`，内存约 `38 MB`），窗口最小化后自动暂停前端轮询；
+- **轻量可维护日志与一键脱敏导出（v2.2）**：自动滚动记录运行报错（`data/logs/app.log`）与结构化额度使用轨迹（`data/logs/usage_history.jsonl`，14 天自动清理、上限 `< 3.5 MB`），设置页一键导出**全自动脱敏诊断包 `.zip`** 或复制 Markdown 摘要，方便核对统计与反馈排查。
 
 ---
 
@@ -52,10 +53,26 @@
 
 ---
 
-## 三、开发与自测
+## 三、日志查看与一键反馈上传（报错 / 校准使用记录）
+
+软件会在本地 `data/logs/` 目录轻量记录两类文件（自动轮转与 14 天清理，总占用不超过 `3.5 MB`，绝不记录对话内容或凭证）：
+- **`app.log`**：启动、切号、自校准、代理闸门断流切换及报错堆栈；
+- **`usage_history.jsonl`**：每次官方轮询的额度轨迹、本机折算与自动校准事件（便于事后核验准确度或优化系数）。
+
+### 3 步快速上传日志（已自动脱敏）
+1. 在软件右上角点击 **`⚙ 设置`**，滑到底部 **「使用记录与诊断日志」** 区域；
+2. 点击 **`📦 导出脱敏诊断包 (.zip)`**（自动清除 Windows 用户名、本机路径、邮箱、代理密码、账号自定义名与对话内容，内含 `summary.md`、`usage_history.jsonl`、`app.log` 与脱敏配置）或点击 **`📋 复制脱敏摘要`**；
+3. 打开仓库对应模板提交即可（`.zip` 可直接拖拽到 GitHub Issue 文本框上传）：
+   - **[🐛 提交报错 / 上传诊断日志](../../issues/new?template=bug_and_logs.yml)**
+   - **[📊 反馈额度统计偏差 / 校准记录](../../issues/new?template=quota_calibration.yml)**
+   - 或访问 **[全部反馈入口](../../issues/new/choose)**。
+
+---
+
+## 四、开发与自测
 
 ```powershell
-# 运行单元测试（覆盖双源融合引擎、增量日志解析、防跳变漂移、代理闸门断流等）
+# 运行单元测试（覆盖双源融合引擎、增量日志解析、防跳变漂移、代理闸门断流、脱敏日志导出等）
 python -W error::ResourceWarning -m unittest discover -s tests -v
 
 # 手动运行程序（不顺带启动 Antigravity）
@@ -63,4 +80,4 @@ python app.py --no-launch-antigravity
 ```
 
 ### 自动发布 Windows 绿色 `.exe`
-推送版本标签（如 `git tag v2.0.0 && git push origin v2.0.0`）或在 GitHub `Actions` 手动触发 `Build Portable Windows EXE`，GitHub Actions 会自动跑完单元测试并将单文件 `AntigravityQuotaGuard.exe` 发布到 Releases。
+推送版本标签（如 `git tag v2.2.0 && git push origin v2.2.0`）或在 GitHub `Actions` 手动触发 `Build Portable Windows EXE`，GitHub Actions 会自动跑完单元测试并将单文件 `AntigravityQuotaGuard.exe` 发布到 Releases。

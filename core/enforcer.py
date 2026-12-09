@@ -39,14 +39,17 @@ class ExternalEnforcer:
         notify_balloon: Callable[[str, str, str], None] | None = None,
         on_open_dashboard: Callable[[], None] | None = None,
         sound_enabled_fn: Callable[[], bool] | None = None,
+        diagnostics: Any = None,
     ) -> None:
         self.proxy_gate = proxy_gate
         self.notify_balloon = notify_balloon
         self.on_open_dashboard = on_open_dashboard
         self.sound_enabled_fn = sound_enabled_fn
+        self.diagnostics = diagnostics
 
         self._lock = threading.Lock()
         self._last_alert_ts: dict[str, float] = {}
+        self._last_gate_blocked: bool | None = None
 
     def _sound_enabled(self) -> bool:
         return bool(self.sound_enabled_fn()) if self.sound_enabled_fn else True
@@ -72,6 +75,36 @@ class ExternalEnforcer:
             else ""
         )
         self.proxy_gate.set_blocked(should_block, reason=reason)
+        if self._last_gate_blocked is not should_block:
+            self._last_gate_blocked = should_block
+            if self.diagnostics is not None:
+                if should_block:
+                    self.diagnostics.warning(
+                        "enforcer",
+                        "AI upstream proxy gate BLOCKED",
+                        account_id=acct.get("id", ""),
+                        group=primary.get("group_name", ""),
+                        status=status,
+                        mode=mode,
+                    )
+                else:
+                    self.diagnostics.info(
+                        "enforcer",
+                        "AI upstream proxy gate OPEN",
+                        account_id=acct.get("id", ""),
+                        group=primary.get("group_name", ""),
+                        status=status,
+                        mode=mode,
+                    )
+                self.diagnostics.record_usage(
+                    "enforce",
+                    account_id=acct.get("id", ""),
+                    group=primary.get("group_name", ""),
+                    blocked=should_block,
+                    status=status,
+                    mode=mode,
+                    is_sprint=is_sprint,
+                )
 
     def handle_alert(self, acct: dict[str, Any], primary: dict[str, Any]) -> None:
         aid = acct["id"]
@@ -92,6 +125,8 @@ class ExternalEnforcer:
         weekly_pct = primary.get("weekly_remaining_pct", 0.0)
 
         if status == "sprint":
+            if self.diagnostics is not None:
+                self.diagnostics.info("enforcer", "Sprint window alert", account_id=aid, group=gname, weekly_rem_pct=weekly_pct)
             self._emit_balloon(
                 f"🚀 冲刺期已开启 · {acct_name}",
                 f"{gname} 已进入周刷新前冲刺窗口，个人上限已解除，上游发包畅通（账号剩 {weekly_pct:.1f}%）。",
@@ -110,6 +145,17 @@ class ExternalEnforcer:
             return
 
         if status in ("exhausted", "account_exhausted"):
+            if self.diagnostics is not None:
+                self.diagnostics.warning(
+                    "enforcer",
+                    "Quota exhausted alert",
+                    account_id=aid,
+                    group=gname,
+                    status=status,
+                    mode=mode,
+                    local_avail_pct=local_pct,
+                    weekly_rem_pct=weekly_pct,
+                )
             if mode == "interrupt":
                 title = f"🛡️ 已断流中断 · {acct_name}"
                 msg = (

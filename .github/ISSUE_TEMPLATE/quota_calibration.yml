@@ -1,0 +1,54 @@
+name: 📊 额度统计偏差 / 校准记录反馈
+description: 上传脱敏后的使用记录，帮助改进不同套餐档位与模型计费系数
+title: "[Calibration] "
+labels: ["calibration"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        欢迎提供真实使用周期的脱敏日志，帮助持续提升各套餐/模型的本地折算准确度！
+        在额度管家 **`⚙ 设置`** → 点击 **`📦 导出脱敏诊断包 (.zip)`**（内含自动脱敏的 `usage_history.jsonl`）并直接拖入下方即可。
+
+  - type: dropdown
+    id: plan_tier
+    attributes:
+      label: 账号套餐类型（大概档位）
+      options:
+        - Ultra / 高容量档位
+        - Pro / 标准档位
+        - 不确定
+    validations:
+      required: true
+
+  - type: dropdown
+    id: concurrent_others
+    attributes:
+      label: 观察期间是否有其他共享成员同时使用？
+      options:
+        - 仅本机使用（方便精确核对系数）
+        - 有其他成员同时使用
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: observation
+    attributes:
+      label: 官方额度与本地统计对比（以及拖拽上传 .zip 诊断包）
+      description: 可附上一段时间内官方周剩余变化、本地统计变化，并直接拖入 `aqg-diagnostics-*.zip`
+      placeholder: |
+        例如：
+        - 观察时间段：15:00 ~ 17:00
+        - 官方周剩余：90% -> 85%（降 5%）
+        - 本地显示增幅：+4.8%
+        - 拖入 `aqg-diagnostics-*.zip` 附件：
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 已通过内置脱敏工具导出，确认无个人隐私或账号凭证
+          required: true
