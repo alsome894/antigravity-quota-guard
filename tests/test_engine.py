@@ -4,13 +4,16 @@ Multi-Account Cache & Resume, Targeted AI Proxy Gate, and Lightweight Transcript
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 import zipfile
-import io
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,7 +26,7 @@ from core.engine import (
     evaluate_group_dual_source,
 )
 from core.proxy_gate import LocalProxyGate, is_ai_upstream_host
-from core.quota_provider import parse_agy_usage_json
+from core.quota_provider import _attach_single_process_job, _close_win_job, parse_agy_usage_json
 from core.transcript_ledger import (
     GEMINI_GROUP,
     THIRD_PARTY_GROUP,
@@ -524,6 +527,35 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                     self.assertNotIn("alice@example.com", content, f"Leaked email in {name}")
                     self.assertNotIn("supersecret", content, f"Leaked proxy secret in {name}")
                     self.assertNotIn("ghp_1234567890", content, f"Leaked token in {name}")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object test")
+    def test_single_process_job_blocks_grandchild_spawn(self) -> None:
+        """Win32 Job Object with ActiveProcessLimit=1 prevents agy --bg-updater console flashes."""
+        child_code = (
+            "import subprocess, sys, time\n"
+            "time.sleep(0.15)\n"
+            "try:\n"
+            "    subprocess.Popen([sys.executable, '-c', 'pass']).wait(timeout=5)\n"
+            "    print('SPAWNED')\n"
+            "except OSError as e:\n"
+            "    print('BLOCKED', getattr(e, 'winerror', -1))\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=0x08000000,
+        )
+        job = _attach_single_process_job(proc)
+        self.assertIsNotNone(job)
+        try:
+            out, err = proc.communicate(timeout=10)
+        finally:
+            _close_win_job(job)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("BLOCKED", out)
 
 
 if __name__ == "__main__":

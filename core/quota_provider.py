@@ -6,6 +6,7 @@ Never reads or modifies any OAuth tokens, secrets, or Antigravity internal files
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -267,6 +268,101 @@ def _hidden_startupinfo():
     return si
 
 
+def _attach_single_process_job(proc: subprocess.Popen[Any]) -> int | None:
+    """Attach a Windows Job Object with ActiveProcessLimit=1 to `proc`.
+
+    Prevents `agy.exe usage --json` from spawning detached background grandchildren
+    (such as `agy.exe --bg-updater` -> `agy.exe --version`, which flashes a visible
+    992x517 console window on Windows when launched without a console).
+    Normal user launches of Antigravity / `agy` are completely unaffected.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes.wintypes as wt
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                (f, ctypes.c_uint64)
+                for f in (
+                    "ReadOperationCount",
+                    "WriteOperationCount",
+                    "OtherOperationCount",
+                    "ReadTransferCount",
+                    "WriteTransferCount",
+                    "OtherTransferCount",
+                )
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wt.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wt.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wt.DWORD),
+                ("SchedulingClass", wt.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JobObjectExtendedLimitInformation = 9
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wt.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
+        kernel32.SetInformationJobObject.restype = wt.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        )
+        info.BasicLimitInformation.ActiveProcessLimit = 1
+        if not kernel32.SetInformationJobObject(
+            job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            kernel32.CloseHandle(job)
+            return None
+
+        proc_handle = int(getattr(proc, "_handle", 0) or 0)
+        if not proc_handle or not kernel32.AssignProcessToJobObject(job, proc_handle):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _close_win_job(job_handle: int | None) -> None:
+    if job_handle and os.name == "nt":
+        try:
+            ctypes.windll.kernel32.CloseHandle(job_handle)
+        except Exception:
+            pass
+
+
 def _run_agy_once(exe: str, proxy_url: str | None, env_userprofile: str, timeout_sec: int) -> QuotaSnapshot:
     env = _build_subprocess_env(proxy_url, extra_userprofile=env_userprofile)
     proc = subprocess.Popen(
@@ -281,15 +377,19 @@ def _run_agy_once(exe: str, proxy_url: str | None, env_userprofile: str, timeout
         creationflags=CREATE_NO_WINDOW,
         startupinfo=_hidden_startupinfo(),
     )
+    job = _attach_single_process_job(proc)
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_sec)
-    except subprocess.TimeoutExpired:
         try:
-            proc.kill()
-            proc.communicate(timeout=2)
-        except Exception:
-            pass
-        raise TimeoutError(f"查询超时（超过 {timeout_sec} 秒），请检查代理或网络连通性")
+            stdout, stderr = proc.communicate(timeout=timeout_sec)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+            raise TimeoutError(f"查询超时（超过 {timeout_sec} 秒），请检查代理或网络连通性")
+    finally:
+        _close_win_job(job)
 
     if proc.returncode != 0:
         err = (stderr or stdout or "").strip()

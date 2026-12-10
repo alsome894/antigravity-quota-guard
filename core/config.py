@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Antigravity 额度管家"
-APP_VERSION = "2.2.2"
+APP_VERSION = "2.2.3"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
