@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Antigravity 额度管家"
-APP_VERSION = "2.2.3"
+APP_VERSION = "2.3.0"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
@@ -78,7 +78,7 @@ def make_default_account(
 
 def default_config() -> dict[str, Any]:
     return {
-        "schema_version": 6,
+        "schema_version": 7,
         "ui": {
             "theme": "light",            # Default Light theme; VS Code Dark+ inverted dark mode
             "port": 18765,
@@ -155,16 +155,12 @@ class ConfigStore:
                 return defaults
             prev_schema = int(raw.get("schema_version", 1))
             cfg = _deep_merge(defaults, raw)
-            # Migrate older schemas (<6) cleanly to v2.2.1 calibrated engine
-            if prev_schema < 6:
-                cfg["schema_version"] = 6
-                if prev_schema < 3:
-                    cfg["ui"]["theme"] = "light"
-                    cfg["launcher"]["auto_launch_antigravity"] = True
-                    cfg["launcher"]["use_proxy_gate"] = True
-                cfg["ui"]["local_scan_interval_sec"] = 5
-                cfg["ui"]["active_poll_interval_sec"] = 60
-                cfg["ui"]["poll_interval_sec"] = 120
+            if prev_schema < 7:
+                cfg["schema_version"] = 7
+            if prev_schema < 3:
+                cfg["ui"]["theme"] = "light"
+                cfg["launcher"]["auto_launch_antigravity"] = True
+                cfg["launcher"]["use_proxy_gate"] = True
             if isinstance(raw.get("accounts"), list) and len(raw["accounts"]) > 0:
                 tmpl = make_default_account()
                 normalized: list[dict[str, Any]] = []
@@ -189,10 +185,20 @@ class ConfigStore:
                                     led["auto_capacity_usd"] = float(item["weekly_capacity_usd"])
                         if isinstance(acct.get("cycle_cache"), dict):
                             item["cycle_cache"] = copy.deepcopy(acct["cycle_cache"])
+                        if prev_schema < 7:
+                            maps = [item.get("ledgers"), *(
+                                entry.get("ledgers") for entry in (item.get("cycle_cache") or {}).values()
+                                if isinstance(entry, dict)
+                            )]
+                            for ledger_map in maps:
+                                if isinstance(ledger_map, dict):
+                                    for ledger in ledger_map.values():
+                                        if isinstance(ledger, dict):
+                                            ledger["cal_anchor_synced"] = False
                         item["last_snapshot"] = copy.deepcopy(acct.get("last_snapshot"))
                         normalized.append(item)
                 cfg["accounts"] = normalized
-            if prev_schema < 6:
+            if prev_schema < 7:
                 self._write_json_atomic(self.config_path, cfg)
             return cfg
         except Exception:
@@ -211,9 +217,11 @@ class ConfigStore:
 
     def update_config(self, updater) -> dict[str, Any]:
         with self._lock:
-            updater(self._config)
-            self._write_json_atomic(self.config_path, self._config)
-            return copy.deepcopy(self._config)
+            candidate = copy.deepcopy(self._config)
+            updater(candidate)
+            self._write_json_atomic(self.config_path, candidate)
+            self._config = candidate
+            return copy.deepcopy(candidate)
 
     def write_runtime_lock(self, port: int, pid: int) -> None:
         self._write_json_atomic(self.lock_path, {"port": port, "pid": pid, "ts": time.time()})

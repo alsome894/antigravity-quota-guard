@@ -42,6 +42,8 @@ from .transcript_ledger import TranscriptLedger
 
 WEEK_SECONDS = 7 * 86400.0
 CACHE_RETENTION_SECONDS = 14 * 86400.0
+SETTLEMENT_LAG_SEC = 2700.0
+PRICING_VERSION = 2
 SHARD_TOLERANCE_PCT = 1.2  # Absorbs Google's ~±0.6% dual-shard bounce under 3-sample median smoothing
 
 
@@ -55,10 +57,9 @@ def parse_iso_utc(ts_str: str) -> float | None:
         dt = datetime.fromisoformat(s)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        if dt.year < 2000:
-            return None
-        return dt.timestamp()
-    except ValueError:
+        ts = dt.timestamp()
+        return ts if ts > 86400 else None
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -126,6 +127,21 @@ def _reopen_windows(ledgers: dict[str, Any], open_ts: float) -> None:
                 tw.append([open_ts, None])
 
 
+def set_active_account(cfg: dict[str, Any], new_account_id: str, now_ts: float) -> None:
+    accounts = cfg.get("accounts") or []
+    old_id = cfg.get("active_account_id")
+    if old_id == new_account_id or not any(acct["id"] == new_account_id for acct in accounts):
+        return
+    for acct in accounts:
+        if acct.get("provider_type", "agy_default") != "agy_default":
+            continue
+        if acct["id"] == old_id:
+            _close_open_windows(acct.get("ledgers") or {}, now_ts)
+        elif acct["id"] == new_account_id:
+            _reopen_windows(acct.get("ledgers") or {}, now_ts)
+    cfg["active_account_id"] = new_account_id
+
+
 def _extract_primary_reset_key(acct: dict[str, Any], snap_dict: dict[str, Any]) -> str:
     """Extract canonical weekly reset_time string of primary model group as account cycle fingerprint."""
     pref = acct.get("primary_group", "Gemini Models")
@@ -181,6 +197,10 @@ def evaluate_group_dual_source(
     weekly_rem_pct = float(weekly_b["remaining_pct"]) if weekly_b else 100.0
     weekly_reset_str = str(weekly_b.get("reset_time", "")) if weekly_b else ""
     weekly_reset_ts = parse_iso_utc(weekly_reset_str)
+    quota_data_reliable = weekly_b is not None and not (
+        weekly_reset_ts is not None and now_ts - weekly_reset_ts > 300 and account.get("last_error")
+    )
+    record_official_sample = record_official_sample and quota_data_reliable
 
     five_h_rem_pct = float(five_h_b["remaining_pct"]) if five_h_b else None
     five_h_reset_str = str(five_h_b.get("reset_time", "")) if five_h_b else ""
@@ -217,10 +237,12 @@ def evaluate_group_dual_source(
             "calibration_offset_pct": 0.0,
             "cal_anchor_official_rem": round(weekly_rem_pct, 4),
             "cal_anchor_local_usd": 0.0,
-            "cal_anchor_synced": True,
+            "cal_anchor_ts": now_ts,
+            "cal_anchor_synced": False,
+            "pricing_version": PRICING_VERSION,
             "auto_capacity_usd": round(configured_cap_usd, 1),
             "suggested_capacity_usd": None,
-            "recent_official_rems": [round(weekly_rem_pct, 4)],
+            "recent_official_rems": [round(weekly_rem_pct, 4)] if record_official_sample else [],
             "last_official_weekly_pct": round(weekly_rem_pct, 4),
             "last_update_ts": now_ts,
         }
@@ -230,10 +252,8 @@ def evaluate_group_dual_source(
         prev_reset_ts = parse_iso_utc(prev_reset_str)
         prev_official = float(new_ledger.get("last_official_weekly_pct", weekly_rem_pct))
 
-        if prev_reset_ts is not None:
-            if weekly_reset_ts is not None and abs(weekly_reset_ts - prev_reset_ts) > 12 * 3600:
-                rolled_over = True
-            elif weekly_reset_ts is None and weekly_rem_pct >= 99.0 and prev_official < 95.0:
+        if quota_data_reliable and prev_reset_ts is not None and weekly_reset_ts is not None:
+            if abs(weekly_reset_ts - prev_reset_ts) > 12 * 3600:
                 rolled_over = True
             elif now_ts >= prev_reset_ts and (weekly_rem_pct - prev_official) >= 20.0:
                 rolled_over = True
@@ -248,8 +268,8 @@ def evaluate_group_dual_source(
             if cycle_start_ts is not None:
                 start_anchor = cycle_start_ts if forward_week else now_ts
                 windows = [[start_anchor, None if is_active_account else now_ts]]
-            # Carry forward learned auto_capacity_usd across normal weekly rollovers of the same account!
-            carried_cap = float(new_ledger.get("auto_capacity_usd") or configured_cap_usd) if forward_week else configured_cap_usd
+            carry_capacity = forward_week and new_ledger.get("pricing_version") == PRICING_VERSION
+            carried_cap = float(new_ledger.get("auto_capacity_usd") or configured_cap_usd) if carry_capacity else configured_cap_usd
             new_ledger = {
                 "cycle_reset_time": weekly_reset_str,
                 "cycle_start_ts": cycle_start_ts,
@@ -257,10 +277,12 @@ def evaluate_group_dual_source(
                 "calibration_offset_pct": 0.0,
                 "cal_anchor_official_rem": round(weekly_rem_pct, 4),
                 "cal_anchor_local_usd": 0.0,
-                "cal_anchor_synced": True,
+                "cal_anchor_ts": now_ts,
+                "cal_anchor_synced": False,
+                "pricing_version": PRICING_VERSION,
                 "auto_capacity_usd": round(carried_cap, 1),
-                "suggested_capacity_usd": new_ledger.get("suggested_capacity_usd") if forward_week else None,
-                "recent_official_rems": [round(weekly_rem_pct, 4)],
+                "suggested_capacity_usd": new_ledger.get("suggested_capacity_usd") if carry_capacity else None,
+                "recent_official_rems": [round(weekly_rem_pct, 4)] if record_official_sample else [],
                 "last_official_weekly_pct": round(weekly_rem_pct, 4),
                 "last_update_ts": now_ts,
             }
@@ -289,7 +311,8 @@ def evaluate_group_dual_source(
                 recent = list(new_ledger.get("recent_official_rems") or [])
                 recent.append(round(weekly_rem_pct, 4))
                 new_ledger["recent_official_rems"] = recent[-3:]
-            new_ledger["last_official_weekly_pct"] = round(weekly_rem_pct, 4)
+            if quota_data_reliable:
+                new_ledger["last_official_weekly_pct"] = round(weekly_rem_pct, 4)
             new_ledger["last_update_ts"] = now_ts
 
     # Summarize local transcript_full.jsonl events strictly inside THIS account's active windows
@@ -303,6 +326,7 @@ def evaluate_group_dual_source(
         "cache_read_tokens": 0,
         "last_event_ts": 0.0,
     }
+    settled_local_usd = 0.0
     if transcript_ledger is not None and cycle_start_ts is not None:
         clipped = _clip_windows_to_cycle(
             new_ledger.get("tracking_windows") or [],
@@ -310,11 +334,25 @@ def evaluate_group_dual_source(
             weekly_reset_ts,
         )
         local_stats = transcript_ledger.summarize(group_name=group_name, windows=clipped)
+        if member_count >= 2 and weekly_reset_ts is not None:
+            settled_windows = _clip_windows_to_cycle(
+                clipped, cycle_start_ts, min(weekly_reset_ts, now_ts - SETTLEMENT_LAG_SEC)
+            )
+            settled_local_usd = float(transcript_ledger.summarize(group_name=group_name, windows=settled_windows)["cost_usd"])
 
     local_usd = float(local_stats["cost_usd"])
-    cal_offset = float(new_ledger.get("calibration_offset_pct", 0.0))
+    if is_new_ledger and isinstance(ledger, dict) and "pending_manual_anchor_pct" in ledger:
+        new_ledger["pending_manual_anchor_pct"] = ledger["pending_manual_anchor_pct"]
+    if quota_data_reliable and "pending_manual_anchor_pct" in new_ledger:
+        target = new_ledger.pop("pending_manual_anchor_pct")
+        new_ledger.update(manual_anchor_pct=target, manual_anchor_usd=round(local_usd, 4),
+                          manual_anchor_official_rem=weekly_rem_pct,
+                          others_confirmed_pct=round(max(0.0, official_used_pct - target), 4))
+    manual_pct = new_ledger.get("manual_anchor_pct")
+    manual_usd = new_ledger.get("manual_anchor_usd")
+    cal_offset = float(new_ledger.get("calibration_offset_pct", 0.0)) if manual_pct is None else 0.0
 
-    # Median-smoothed official remaining filters ±0.6% dual-shard bounce for calibration ONLY
+    # Smoothed readings are for attribution and calibration, not official quota display.
     recent_rems = new_ledger.get("recent_official_rems") or [weekly_rem_pct]
     smoothed_official_rem = float(statistics.median(recent_rems))
 
@@ -325,60 +363,80 @@ def evaluate_group_dual_source(
     else:
         effective_cap_usd = max(10.0, auto_cap)
 
-    if is_new_ledger or rolled_over:
-        new_ledger["cal_anchor_local_usd"] = round(local_usd, 4)
-        new_ledger["cal_anchor_official_rem"] = round(weekly_rem_pct, 4)
-        new_ledger["cal_anchor_synced"] = True
-    elif is_active_account and member_count >= 2 and record_official_sample:
-        if not new_ledger.get("cal_anchor_synced"):
+    if is_active_account and member_count >= 2 and record_official_sample:
+        if not new_ledger.get("cal_anchor_synced") or "cal_anchor_ts" not in new_ledger:
             # Re-sync anchor on first fresh official poll after schema migration
             new_ledger["cal_anchor_local_usd"] = round(local_usd, 4)
             new_ledger["cal_anchor_official_rem"] = round(weekly_rem_pct, 4)
+            new_ledger["cal_anchor_ts"] = now_ts
             new_ledger["cal_anchor_synced"] = True
         else:
             anchor_rem = float(new_ledger.get("cal_anchor_official_rem", smoothed_official_rem))
             anchor_usd = float(new_ledger.get("cal_anchor_local_usd", local_usd))
+            anchor_ts = float(new_ledger["cal_anchor_ts"])
             d_usd = local_usd - anchor_usd
+            eff_now_rem = min(weekly_rem_pct, smoothed_official_rem)
 
             # If official quota rebounded upward after an initial in-flight dip while spend is minimal,
             # lift the anchor so future drops aren't underestimated.
-            if smoothed_official_rem > anchor_rem and d_usd < 3.0:
-                anchor_rem = smoothed_official_rem
+            idle_burn = d_usd < 0.5 and eff_now_rem < anchor_rem - 0.5
+            rebound = smoothed_official_rem > anchor_rem and d_usd < 3.0
+            if idle_burn or rebound:
+                anchor_rem = eff_now_rem if idle_burn else smoothed_official_rem
+                if idle_burn:
+                    new_ledger["suggested_capacity_usd"] = None
                 anchor_usd = local_usd
-                d_usd = 0.0
+                anchor_ts = now_ts
                 new_ledger["cal_anchor_official_rem"] = round(anchor_rem, 4)
                 new_ledger["cal_anchor_local_usd"] = round(anchor_usd, 4)
+                new_ledger["cal_anchor_ts"] = anchor_ts
 
             # Use min(live, median) so a real drop is seen immediately (no 1-poll median lag),
             # while upward stale-shard bounces are still smoothed out.
-            eff_now_rem = min(weekly_rem_pct, smoothed_official_rem)
             d_official_pct = max(0.0, anchor_rem - eff_now_rem)
+            d_settled_usd = max(0.0, settled_local_usd - anchor_usd)
 
             # Proven physical conservation lower bound (valid even with 6 concurrent family members!):
-            # Since my_real_drop <= total_official_drop, C_true >= d_usd / ((d_official_pct + tol) / 100).
-            # Require >= 2 official samples AND either real drop >= 0.5% or substantial spend >= $12
-            # so brief eventual-consistency lag never triggers a false spike.
-            if len(recent_rems) >= 2 and (
-                (d_usd >= 6.0 and d_official_pct >= 0.5) or d_usd >= 12.0
+            if len(recent_rems) >= 2 and now_ts - anchor_ts >= SETTLEMENT_LAG_SEC and (
+                (d_settled_usd >= 6.0 and d_official_pct >= 0.5) or d_settled_usd >= 16.0
             ):
-                lower_bound_cap = d_usd / ((d_official_pct + SHARD_TOLERANCE_PCT) / 100.0)
+                lower_bound_cap = d_settled_usd / ((d_official_pct + SHARD_TOLERANCE_PCT) / 100.0)
                 lower_bound_cap = max(80.0, min(1200.0, lower_bound_cap))
                 if capacity_mode == "auto" and lower_bound_cap > effective_cap_usd:
                     effective_cap_usd = round(lower_bound_cap, 1)
                     new_ledger["auto_capacity_usd"] = effective_cap_usd
+                    new_ledger["pricing_version"] = PRICING_VERSION
 
-            if d_usd >= 6.0 and d_official_pct >= 2.0:
-                implied_mid = d_usd / (d_official_pct / 100.0)
-                if 50.0 <= implied_mid <= 1500.0:
-                    new_ledger["suggested_capacity_usd"] = round(implied_mid, 1)
+            if d_settled_usd >= 8.0 and d_official_pct >= 2.0:
+                implied_mid = d_settled_usd / (d_official_pct / 100.0)
+                new_ledger["suggested_capacity_usd"] = round(implied_mid, 1) if implied_mid >= 150.0 else None
 
+    my_pending_pct = 0.0
     if member_count == 1:
-        my_used_eff = max(0.0, official_used_pct + cal_offset)
+        if manual_pct is not None:
+            anchor_rem = new_ledger.get("manual_anchor_official_rem", weekly_rem_pct)
+            my_used_eff = max(0.0, manual_pct + anchor_rem - weekly_rem_pct)
+        else:
+            my_used_eff = max(0.0, official_used_pct + cal_offset)
         others_used_eff = 0.0
     else:
-        my_used_from_logs = (local_usd / effective_cap_usd) * 100.0
-        my_used_eff = max(0.0, my_used_from_logs + cal_offset)
-        others_used_eff = max(0.0, official_used_pct - my_used_eff)
+        if manual_pct is not None and manual_usd is not None:
+            my_used_eff = max(0.0, manual_pct + max(0.0, local_usd - manual_usd) / effective_cap_usd * 100.0)
+            my_settled_pct = max(0.0, manual_pct + max(0.0, settled_local_usd - manual_usd) / effective_cap_usd * 100.0)
+        else:
+            my_used_eff = max(0.0, local_usd / effective_cap_usd * 100.0 + cal_offset)
+            my_settled_pct = max(0.0, settled_local_usd / effective_cap_usd * 100.0 + cal_offset)
+        my_pending_pct = max(0.0, my_used_eff - my_settled_pct)
+        smoothed_official_used = max(0.0, 100.0 - smoothed_official_rem)
+        confirmed = float(new_ledger.get("others_confirmed_pct", 0.0))
+        if 0.0 < confirmed - max(smoothed_official_used, official_used_pct) <= SHARD_TOLERANCE_PCT:
+            smoothed_official_used = confirmed
+        raw_others_pct = max(0.0, smoothed_official_used - my_settled_pct)
+        official_ceiling = max(smoothed_official_used, official_used_pct)
+        if record_official_sample or "others_confirmed_pct" not in new_ledger:
+            confirmed = round(min(official_ceiling, max(confirmed, raw_others_pct)), 4)
+            new_ledger["others_confirmed_pct"] = confirmed
+        others_used_eff = min(official_ceiling, max(confirmed, raw_others_pct))
 
     personal_nominal_rem_pct = max(0.0, personal_cap_pct - my_used_eff)
 
@@ -404,7 +462,9 @@ def evaluate_group_dual_source(
         effective_avail_account_pct = normal_avail_account_pct
         local_available_pct = normal_local_pct
 
-    if weekly_rem_pct <= 0.01:
+    if not quota_data_reliable:
+        status = "stale"
+    elif weekly_rem_pct <= 0.01:
         status = "account_exhausted"
     elif is_sprint:
         status = "sprint"
@@ -432,7 +492,9 @@ def evaluate_group_dual_source(
         "effective_avail_account_pct": round(effective_avail_account_pct, 3),
         "personal_cap_pct": round(personal_cap_pct, 3),
         "my_used_pct": round(my_used_eff, 3),
+        "my_pending_pct": round(my_pending_pct, 3),
         "others_used_pct": round(others_used_eff, 3),
+        "quota_data_reliable": quota_data_reliable,
         "weekly_remaining_pct": round(weekly_rem_pct, 3),
         "five_h_remaining_pct": round(five_h_rem_pct, 3) if five_h_rem_pct is not None else None,
         "weekly_reset_time": weekly_reset_str,
@@ -718,7 +780,9 @@ class QuotaEngine:
                         "calibration_offset_pct": 0.0,
                         "cal_anchor_official_rem": round(w_rem, 4),
                         "cal_anchor_local_usd": 0.0,
-                        "cal_anchor_synced": True,
+                        "cal_anchor_ts": now_ts,
+                        "cal_anchor_synced": False,
+                        "pricing_version": PRICING_VERSION,
                         "auto_capacity_usd": round(configured_cap, 1),
                         "suggested_capacity_usd": None,
                         "recent_official_rems": [],
@@ -826,7 +890,15 @@ class QuotaEngine:
 
                     snap_dict = snap.to_dict()
                     # May auto-switch to another matched card OR restore cached ledger on single card!
-                    target_acct = self._handle_detected_account_switch(mutable_cfg, acct, snap_dict, now_ts)
+                    target_acct = acct
+                    if not (target_account_id and acct["id"] != mutable_cfg.get("active_account_id")
+                            and acct.get("provider_type", "agy_default") == "agy_default"):
+                        target_acct = self._handle_detected_account_switch(mutable_cfg, acct, snap_dict, now_ts)
+                    prev_snap = target_acct.get("last_snapshot") or {}
+                    fresh_sample = not (
+                        snap.source == prev_snap.get("source") == "snapshot_file"
+                        and snap.fetched_ts == prev_snap.get("fetched_ts")
+                    )
                     target_acct["last_poll_ts"] = now_ts
                     target_acct["consecutive_errors"] = 0
                     target_acct["last_error"] = ""
@@ -852,7 +924,7 @@ class QuotaEngine:
                             is_active_account=is_acct_active,
                             now_ts=now_ts,
                             allow_mutate_windows=True,
-                            record_official_sample=True,
+                            record_official_sample=fresh_sample,
                         )
                         ledgers[gname] = new_ledger
                         group_metrics.append(metrics)
@@ -885,7 +957,6 @@ class QuotaEngine:
                             )
 
                     primary = self._pick_primary_metric(target_acct, group_metrics)
-                    self._computed[target_acct["id"]] = {"groups": group_metrics, "primary": primary}
                     if primary is not None:
                         pending_alerts.append((copy.deepcopy(target_acct), copy.deepcopy(primary)))
                         diag_events.append(
@@ -945,20 +1016,7 @@ class QuotaEngine:
         now_ts = time.time()
 
         def _upd(cfg: dict[str, Any]) -> None:
-            accts = cfg.get("accounts") or []
-            if not any(a["id"] == new_account_id for a in accts):
-                return
-            old_id = cfg.get("active_account_id")
-            if old_id == new_account_id:
-                return
-            cfg["active_account_id"] = new_account_id
-            for a in accts:
-                if a.get("provider_type", "agy_default") != "agy_default":
-                    continue
-                if a["id"] == old_id:
-                    _close_open_windows(a.get("ledgers") or {}, now_ts)
-                elif a["id"] == new_account_id:
-                    _reopen_windows(a.get("ledgers") or {}, now_ts)
+            set_active_account(cfg, new_account_id, now_ts)
 
         self.store.update_config(_upd)
         self._switch_hint = ""
@@ -1034,27 +1092,21 @@ class QuotaEngine:
                 if acct["id"] != account_id:
                     continue
                 led = acct.setdefault("ledgers", {}).setdefault(group_name, {})
-                member_count = max(1, int(acct.get("member_count", 5)))
-                cap_mode = str(acct.get("capacity_mode", "auto"))
-                cap_usd = max(
-                    10.0,
-                    float(led.get("auto_capacity_usd") or acct.get("weekly_capacity_usd", 450.0))
-                    if cap_mode == "auto"
-                    else float(acct.get("weekly_capacity_usd", 450.0)),
-                )
-                if member_count == 1:
-                    last_rem = float(led.get("last_official_weekly_pct", 100.0))
-                    base_pct = max(0.0, 100.0 - last_rem)
-                else:
-                    tl = self._get_transcript_for_account(acct)
-                    c_start = led.get("cycle_start_ts") or (now_ts - WEEK_SECONDS)
-                    c_end = parse_iso_utc(str(led.get("cycle_reset_time", "")))
-                    clipped = _clip_windows_to_cycle(
-                        led.get("tracking_windows") or [[c_start, None]], float(c_start), c_end
-                    )
-                    usd = tl.summarize(group_name=group_name, windows=clipped)["cost_usd"] if tl else 0.0
-                    base_pct = (usd / cap_usd) * 100.0
-                led["calibration_offset_pct"] = round(target - base_pct, 4)
+                if "tracking_windows" not in led:
+                    led["pending_manual_anchor_pct"] = round(target, 4)
+                    break
+                tl = self._get_transcript_for_account(acct)
+                if tl is not None and tl is not self.default_transcript:
+                    tl.scan_incremental()
+                cycle_start = led.get("cycle_start_ts") or (now_ts - WEEK_SECONDS)
+                cycle_end = parse_iso_utc(str(led.get("cycle_reset_time", "")))
+                clipped = _clip_windows_to_cycle(led["tracking_windows"], cycle_start, cycle_end)
+                cur_usd = tl.summarize(group_name=group_name, windows=clipped)["cost_usd"] if tl else 0.0
+                last_rem = float(led.get("last_official_weekly_pct", 100.0))
+                led.update(manual_anchor_pct=round(target, 4), manual_anchor_usd=round(cur_usd, 4),
+                           manual_anchor_official_rem=last_rem, calibration_offset_pct=0.0,
+                           others_confirmed_pct=round(max(0.0, 100.0 - last_rem - target), 4),
+                           recent_official_rems=[last_rem])
                 break
 
         self.store.update_config(_upd)
@@ -1074,10 +1126,17 @@ class QuotaEngine:
                 targets = [group_name] if group_name else list(ledgers.keys())
                 for g in targets:
                     if g in ledgers and isinstance(ledgers[g], dict):
-                        ledgers[g]["tracking_windows"] = [[now_ts, None]]
-                        ledgers[g]["calibration_offset_pct"] = 0.0
-                        ledgers[g]["cal_anchor_local_usd"] = 0.0
-                        ledgers[g]["cal_anchor_official_rem"] = ledgers[g].get("last_official_weekly_pct", 100.0)
+                        led = ledgers[g]
+                        if "tracking_windows" not in led:
+                            ledgers.pop(g)
+                            continue
+                        tracking = (account_id == cfg.get("active_account_id")
+                                    or acct.get("provider_type") == "agy_profile")
+                        led["tracking_windows"] = [[now_ts, None]] if tracking else []
+                        for key in ("manual_anchor_pct", "manual_anchor_usd", "manual_anchor_official_rem",
+                                    "others_confirmed_pct", "pending_manual_anchor_pct"):
+                            led.pop(key, None)
+                        led.update(calibration_offset_pct=0.0, cal_anchor_synced=False, suggested_capacity_usd=None)
                 break
 
         self.store.update_config(_upd)

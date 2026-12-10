@@ -35,7 +35,7 @@ USAGE_RETENTION_SEC = 14 * 86400     # Keep at most 14 days of structured usage 
 _RE_WIN_USER_PATH = re.compile(r"([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\s\"'<>|]+)", re.IGNORECASE)
 _RE_POSIX_USER_PATH = re.compile(r"(/(?:Users|home)/)([^/\s\"'<>|]+)")
 _RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_RE_URL_AUTH = re.compile(r"(https?://)([^:@/\s]+:[^@/\s]+)@", re.IGNORECASE)
+_RE_URL_AUTH = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^:@/\s]+:[^@/\s]+)@")
 _RE_SECRET_TOKEN = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._\-]{16,}|(?:sk|ghp|gho|github_pat|AIza)[A-Za-z0-9_\-]{12,})",
     re.IGNORECASE,
@@ -70,6 +70,16 @@ def _sanitize_any(obj: Any) -> Any:
     return obj
 
 
+def _scrub_provider_config(acct: dict[str, Any], profile_alias: str) -> None:
+    provider = acct.get("provider_config")
+    if isinstance(provider, dict):
+        for key in ("agy_path", "env_userprofile", "snapshot_path", "custom_command"):
+            if provider.get(key):
+                provider[key] = "<REDACTED>"
+        if provider.get("ccswitch_name"):
+            provider["ccswitch_name"] = profile_alias
+
+
 def sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """Return a privacy-safe deep copy of config.json suitable for public issue diagnostics."""
     safe = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
@@ -97,13 +107,7 @@ def sanitize_config(cfg: dict[str, Any]) -> dict[str, Any]:
                 acct["email_hint"] = "<REDACTED>"
             if acct.get("last_error"):
                 acct["last_error"] = sanitize_text(str(acct["last_error"]))
-            pcfg = acct.get("provider_config")
-            if isinstance(pcfg, dict):
-                for pk in ("agy_path", "env_userprofile", "snapshot_path", "custom_command"):
-                    if pcfg.get(pk):
-                        pcfg[pk] = sanitize_text(str(pcfg[pk]))
-                if pcfg.get("ccswitch_name"):
-                    pcfg["ccswitch_name"] = f"CCSwitch-{idx}"
+            _scrub_provider_config(acct, f"CCSwitch-{idx}")
 
     return _sanitize_any(safe)
 
@@ -121,6 +125,7 @@ def sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
             if acct.get("id"):
                 id_to_alias[str(acct["id"])] = alias
             acct["name"] = alias
+            _scrub_provider_config(acct, f"CCSwitch-{idx}")
             if acct.get("last_error"):
                 acct["last_error"] = sanitize_text(str(acct["last_error"]))
 
@@ -128,6 +133,7 @@ def sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
     if isinstance(active, dict):
         aid = str(active.get("id") or "")
         active["name"] = id_to_alias.get(aid, "Account-Active")
+        _scrub_provider_config(active, "<CCSWITCH_PROFILE>")
         if active.get("last_error"):
             active["last_error"] = sanitize_text(str(active["last_error"]))
 
@@ -147,8 +153,13 @@ def sanitize_state(state: dict[str, Any]) -> dict[str, Any]:
             if safe["launcher"].get(k):
                 safe["launcher"][k] = sanitize_text(str(safe["launcher"][k]))
 
-    if isinstance(safe.get("proxy_gate"), dict) and safe["proxy_gate"].get("block_reason"):
-        safe["proxy_gate"]["block_reason"] = sanitize_text(str(safe["proxy_gate"]["block_reason"]))
+    gate = safe.get("proxy_gate")
+    if isinstance(gate, dict):
+        for key in ("reason", "block_reason"):
+            if gate.get(key):
+                gate[key] = "<BLOCK_REASON>"
+    if safe.get("switch_hint"):
+        safe["switch_hint"] = "<SWITCH_HINT>"
 
     return _sanitize_any(safe)
 
@@ -164,9 +175,9 @@ class DiagnosticLogger:
         self._lock = threading.RLock()
         self._prune_old_usage_records()
 
-    def _rotate_if_needed(self, path: Path, max_bytes: int, backups: int) -> None:
+    def _rotate_if_needed(self, path: Path, max_bytes: int, backups: int, next_bytes: int) -> None:
         try:
-            if not path.exists() or path.stat().st_size < max_bytes:
+            if not path.exists() or path.stat().st_size + next_bytes <= max_bytes:
                 return
             for i in range(backups, 0, -1):
                 src = path if i == 1 else Path(f"{path}.{i - 1}")
@@ -236,11 +247,12 @@ class DiagnosticLogger:
             tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             line += sanitize_text(tb).rstrip() + "\n"
 
+        encoded = line.encode("utf-8", errors="replace")
         with self._lock:
             try:
-                self._rotate_if_needed(self.app_log_path, APP_LOG_MAX_BYTES, APP_LOG_BACKUPS)
-                with self.app_log_path.open("a", encoding="utf-8") as f:
-                    f.write(line)
+                self._rotate_if_needed(self.app_log_path, APP_LOG_MAX_BYTES, APP_LOG_BACKUPS, len(encoded))
+                with self.app_log_path.open("ab") as f:
+                    f.write(encoded)
             except OSError:
                 pass
 
@@ -272,11 +284,11 @@ class DiagnosticLogger:
             if v is not None:
                 rec[k] = _sanitize_any(v)
 
-        encoded = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
+        encoded = (json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors="replace")
         with self._lock:
             try:
-                self._rotate_if_needed(self.usage_log_path, USAGE_LOG_MAX_BYTES, USAGE_LOG_BACKUPS)
-                with self.usage_log_path.open("a", encoding="utf-8") as f:
+                self._rotate_if_needed(self.usage_log_path, USAGE_LOG_MAX_BYTES, USAGE_LOG_BACKUPS, len(encoded))
+                with self.usage_log_path.open("ab") as f:
                     f.write(encoded)
             except OSError:
                 pass
@@ -298,7 +310,11 @@ class DiagnosticLogger:
                     pass
         joined = "".join(chunks)
         if max_chars > 0 and len(joined) > max_chars:
-            joined = "...(earlier lines truncated)...\n" + joined[-max_chars:]
+            start = len(joined) - max_chars
+            if joined[start - 1] != "\n":
+                newline = joined.find("\n", start)
+                start = newline + 1 if newline >= 0 else len(joined)
+            joined = joined[start:]
         return sanitize_text(joined)
 
     def get_stats(self) -> dict[str, Any]:

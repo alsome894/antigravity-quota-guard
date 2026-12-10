@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -129,8 +129,9 @@ class _FileState:
     mtime: float = 0.0
     size: int = 0
     offset: int = 0
-    seen_steps: set[int] | None = None
-    events: list[UsageEvent] | None = None
+    seen_steps: dict[int, float] = field(default_factory=dict)
+    events: list[UsageEvent] = field(default_factory=list)
+    oldest_event_ts: float = float("inf")
 
 
 class TranscriptLedger:
@@ -181,14 +182,17 @@ class TranscriptLedger:
                 current_paths.add(key)
 
                 fstate = self._files.get(key)
+                if fstate is not None and 0 < cutoff and fstate.oldest_event_ts < cutoff:
+                    fstate.events = [ev for ev in fstate.events if ev.ts >= cutoff]
+                    fstate.seen_steps = {step: ts for step, ts in fstate.seen_steps.items() if ts >= cutoff}
+                    fstate.oldest_event_ts = min((ev.ts for ev in fstate.events), default=float("inf"))
                 if fstate is not None and fstate.size == st.st_size and abs(fstate.mtime - st.st_mtime) < 0.001:
                     continue
 
                 if fstate is None or st.st_size < fstate.offset:
-                    fstate = _FileState(seen_steps=set(), events=[])
+                    fstate = _FileState()
                     self._files[key] = fstate
 
-                assert fstate.seen_steps is not None and fstate.events is not None
                 try:
                     with fp.open("rb") as f:
                         f.seek(fstate.offset)
@@ -200,37 +204,33 @@ class TranscriptLedger:
                 if last_nl == -1:
                     continue
                 complete_bytes = raw_chunk[: last_nl + 1]
-                fstate.offset = fstate.offset + len(complete_bytes)
-                fstate.mtime = st.st_mtime
-                fstate.size = st.st_size
 
                 for raw_line in complete_bytes.splitlines():
                     if b'"input_tokens"' not in raw_line:
                         continue
                     try:
                         obj = json.loads(raw_line.decode("utf-8", errors="replace"))
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict) or "input_tokens" not in obj:
-                        continue
-                    step_idx = obj.get("step_index")
-                    if isinstance(step_idx, int):
-                        if step_idx in fstate.seen_steps:
+                        if not isinstance(obj, dict) or "input_tokens" not in obj:
                             continue
-                        fstate.seen_steps.add(step_idx)
-
-                    ts = _parse_ts(str(obj.get("created_at") or ""))
-                    if ts is None or (cutoff > 0 and ts < cutoff):
+                        step_idx = obj.get("step_index")
+                        if type(step_idx) is int and step_idx in fstate.seen_steps:
+                            continue
+                        ts = _parse_ts(str(obj.get("created_at") or ""))
+                        if ts is None or (cutoff > 0 and ts < cutoff):
+                            continue
+                        inp = int(obj.get("input_tokens") or 0)
+                        outp = int(obj.get("output_tokens") or 0)
+                        cache = int(obj.get("cache_read_tokens") or 0)
+                        thinking = int(obj.get("thinking_tokens") or 0)
+                        if min(inp, outp, cache, thinking) < 0 or not any((inp, outp, cache, thinking)):
+                            continue
+                        model = str(obj.get("model") or "")
+                        grp = classify_model_group(model)
+                        u_usd, c_usd = estimate_turn_cost_parts_usd(model, inp, outp, cache, thinking)
+                    except (ValueError, TypeError, OverflowError, OSError, RecursionError):
                         continue
-                    inp = int(obj.get("input_tokens") or 0)
-                    outp = int(obj.get("output_tokens") or 0)
-                    cache = int(obj.get("cache_read_tokens") or 0)
-                    thinking = int(obj.get("thinking_tokens") or 0)
-                    if inp <= 0 and outp <= 0 and cache <= 0 and thinking <= 0:
-                        continue
-                    model = str(obj.get("model") or "")
-                    grp = classify_model_group(model)
-                    u_usd, c_usd = estimate_turn_cost_parts_usd(model, inp, outp, cache, thinking)
+                    if type(step_idx) is int:
+                        fstate.seen_steps[step_idx] = ts
                     fstate.events.append(
                         UsageEvent(
                             ts=ts,
@@ -242,7 +242,11 @@ class TranscriptLedger:
                             cache_usd=c_usd,
                         )
                     )
+                    fstate.oldest_event_ts = min(fstate.oldest_event_ts, ts)
                     new_count += 1
+                fstate.offset += len(complete_bytes)
+                fstate.mtime = st.st_mtime
+                fstate.size = st.st_size
 
             # Drop removed or expired files from memory
             for old_key in list(self._files.keys()):
@@ -313,11 +317,6 @@ class TranscriptLedger:
         }
 
     def latest_event_ts(self) -> float:
-        latest = 0.0
         with self._lock:
-            for fstate in self._files.values():
-                if fstate.events:
-                    t = fstate.events[-1].ts
-                    if t > latest:
-                        latest = t
-        return latest
+            return max((max((ev.ts for ev in fs.events), default=0.0)
+                        for fs in self._files.values()), default=0.0)

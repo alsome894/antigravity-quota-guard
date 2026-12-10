@@ -65,12 +65,14 @@ class ExternalEnforcer:
         is_sprint = bool(primary.get("is_sprint", False))
 
         should_block = (
-            mode == "interrupt"
-            and not is_sprint
-            and status in ("exhausted", "account_exhausted")
+            bool(primary.get("quota_data_reliable", True))
+            and acct.get("enabled", True)
+            and mode == "interrupt"
+            and (status == "account_exhausted" or (status == "exhausted" and not is_sprint))
         )
+        exhausted_scope = "账号" if status == "account_exhausted" else "个人"
         reason = (
-            f"账号「{acct.get('name', '')}」本周个人配额已耗尽（{primary.get('group_name', '')}），已停止向上游发包"
+            f"账号「{acct.get('name', '')}」本周{exhausted_scope}配额已耗尽（{primary.get('group_name', '')}），已停止向上游发包"
             if should_block
             else ""
         )

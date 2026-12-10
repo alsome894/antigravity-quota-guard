@@ -96,6 +96,7 @@ def launch_antigravity_official(
                 cwd=str(p.parent),
                 env=env,
                 close_fds=True,
+                stdin=subprocess.DEVNULL,
                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
                 if os.name == "nt"
                 else 0,

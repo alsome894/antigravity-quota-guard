@@ -3,7 +3,7 @@
 Inspired by sub2api's upstream isolation:
   - Normal state:  transparently relays traffic to the upstream proxy (e.g. Clash Verge)
                    or directly to the internet. Zero TLS MITM, zero certificates, tiny RAM.
-  - Blocked state: ONLY blocks AI model inference upstream hosts (*.googleapis.com,
+  - Blocked state: ONLY blocks AI model inference upstream hosts (specific Google API hosts,
                    *antigravity*, *cloudcode*, api.anthropic.com, api.openai.com) with
                    HTTP 503 and closes active AI tunnels, while keeping localhost,
                    GitHub, web docs, and Antigravity's open UI completely usable!
@@ -22,8 +22,11 @@ BUFFER_SIZE = 65536
 
 # Only upstream AI inference hosts are blocked when personal weekly quota is exhausted.
 AI_UPSTREAM_SUFFIXES = (
-    ".googleapis.com",
-    "googleapis.com",
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    ".cloudcode-pa.googleapis.com",
     ".antigravity.google",
     "antigravity.google",
     ".anthropic.com",
@@ -54,12 +57,10 @@ def is_ai_upstream_host(host: str) -> bool:
     if not h or _is_loopback_host(h):
         return False
     for suf in AI_UPSTREAM_SUFFIXES:
-        if h == suf.lstrip(".") or h.endswith(suf):
+        if h == suf or (suf.startswith(".") and h.endswith(suf)):
             return True
-    for kw in AI_UPSTREAM_KEYWORDS:
-        if kw in h:
-            return True
-    return False
+    labels = h.replace("-", ".").split(".")
+    return any(kw in labels for kw in AI_UPSTREAM_KEYWORDS)
 
 
 def _parse_proxy_host_port(proxy_url: str | None) -> tuple[str, int] | None:
@@ -68,11 +69,42 @@ def _parse_proxy_host_port(proxy_url: str | None) -> tuple[str, int] | None:
     u = proxy_url.strip()
     if "://" not in u:
         u = "http://" + u
-    parsed = urllib.parse.urlparse(u)
-    if not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlsplit(u)
+        if parsed.scheme == "http" and parsed.hostname and parsed.port != 0:
+            return parsed.hostname, parsed.port or 80
+    except ValueError:
         return None
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    return parsed.hostname, int(port)
+    return None
+
+
+def _prepare_plain_request(header: bytes, request_line: bytes, host_header: bytes) -> tuple[bytes, int]:
+    headers = []
+    body_length = None
+    for line in header.split(b"\r\n")[1:-2]:
+        name, sep, value = line.partition(b":")
+        if not sep or not name or name.split() != [name]:
+            raise ValueError("Invalid proxy request header")
+        name = name.lower()
+        if name == b"content-length":
+            length = value.strip()
+            if body_length is not None or not length.isdigit():
+                raise ValueError("Invalid proxy request length")
+            body_length = int(length)
+        if name in (b"transfer-encoding", b"upgrade"):
+            raise ValueError("Unsupported plain proxy request framing")
+        if name not in (b"host", b"connection", b"proxy-connection"):
+            headers.append(line)
+    headers.extend((b"Host: " + host_header, b"Connection: close", b"Proxy-Connection: close", b"", b""))
+    return b"\r\n".join((request_line, *headers)), body_length or 0
+
+
+def _close_socket(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    sock.close()
 
 
 def _read_http_header(sock: socket.socket, max_bytes: int = 65536) -> tuple[bytes, bytes]:
@@ -129,6 +161,7 @@ class LocalProxyGate:
         self._server_sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
         self._active_ai_sockets: set[socket.socket] = set()
+        self._all_sockets: set[socket.socket] = set()
         self._seen_any_traffic = False
 
     @property
@@ -161,16 +194,11 @@ class LocalProxyGate:
             if blocked and not was_blocked:
                 # Immediately sever active AI upstream keep-alive/HTTP2 tunnels only
                 sockets_to_drop = list(self._active_ai_sockets)
+                self._active_ai_sockets.clear()
+                self._all_sockets.difference_update(sockets_to_drop)
 
         for s in sockets_to_drop:
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-            try:
-                s.close()
-            except Exception:
-                pass
+            _close_socket(s)
 
     def start(self) -> int:
         with self._lock:
@@ -205,17 +233,16 @@ class LocalProxyGate:
             self._running = False
             srv = self._server_sock
             self._server_sock = None
-            socks = list(self._active_ai_sockets)
+            socks = list(self._all_sockets)
+            self._all_sockets.clear()
+            self._active_ai_sockets.clear()
         if srv:
             try:
                 srv.close()
             except Exception:
                 pass
         for s in socks:
-            try:
-                s.close()
-            except Exception:
-                pass
+            _close_socket(s)
         if self._accept_thread and self._accept_thread.is_alive():
             self._accept_thread.join(timeout=2.0)
 
@@ -230,18 +257,23 @@ class LocalProxyGate:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
+            if self._register_connection(client, False):
+                threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
+            else:
+                _close_socket(client)
 
-    def _register_ai(self, *socks: socket.socket) -> None:
+    def _register_connection(self, sock: socket.socket, is_ai: bool,
+                             client: socket.socket | None = None) -> bool:
         with self._lock:
-            self._seen_any_traffic = True
-            for s in socks:
-                self._active_ai_sockets.add(s)
-
-    def _unregister_ai(self, *socks: socket.socket) -> None:
-        with self._lock:
-            for s in socks:
-                self._active_ai_sockets.discard(s)
+            if not self._running or (client is not None and client not in self._all_sockets):
+                return False
+            if is_ai:
+                if self._blocked:
+                    return False
+                self._active_ai_sockets.add(sock)
+                self._seen_any_traffic = True
+            self._all_sockets.add(sock)
+            return True
 
     def _send_blocked_response(self, client: socket.socket) -> None:
         with self._lock:
@@ -262,48 +294,44 @@ class LocalProxyGate:
         except Exception:
             pass
 
-    def _relay(self, s1: socket.socket, s2: socket.socket, is_ai: bool) -> None:
-        if is_ai:
-            self._register_ai(s1, s2)
-        try:
-            s1.setblocking(False)
-            s2.setblocking(False)
-            pair = [s1, s2]
-            while self._running:
-                if is_ai and self.is_blocked():
-                    break
+    def _relay(self, client: socket.socket, upstream: socket.socket, body_left: int | None) -> None:
+        client.setblocking(False)
+        upstream.setblocking(False)
+        pair = [client, upstream]
+        while self._running:
+            try:
+                sources = [upstream] if body_left == 0 else pair
+                readable, _, errored = select.select(sources, [], pair, 1.0)
+            except (OSError, ValueError):
+                break
+            if errored:
+                break
+            for src in readable:
+                dst = upstream if src is client else client
+                size = min(BUFFER_SIZE, body_left) if src is client and body_left is not None else BUFFER_SIZE
                 try:
-                    readable, _, errored = select.select(pair, [], pair, 1.0)
-                except (OSError, ValueError):
-                    break
-                if errored:
-                    break
-                for src in readable:
-                    dst = s2 if src is s1 else s1
-                    try:
-                        data = src.recv(BUFFER_SIZE)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        return
-                    if not data:
-                        return
-                    try:
-                        dst.setblocking(True)
-                        dst.sendall(data)
-                        dst.setblocking(False)
-                    except OSError:
-                        return
-        finally:
-            if is_ai:
-                self._unregister_ai(s1, s2)
+                    data = src.recv(size)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                if src is client and body_left is not None:
+                    body_left -= len(data)
+                try:
+                    dst.settimeout(15.0)
+                    dst.sendall(data)
+                    dst.setblocking(False)
+                except OSError:
+                    return
 
     def _handle_client(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
         try:
             client.settimeout(15.0)
             header, leftover = _read_http_header(client)
-            if not header:
+            if not header.endswith(b"\r\n\r\n"):
                 return
 
             first_line = header.split(b"\r\n", 1)[0].decode("latin-1", errors="replace").strip()
@@ -331,52 +359,52 @@ class LocalProxyGate:
             is_local = _is_loopback_host(dest_host)
             is_ai = is_ai_upstream_host(dest_host)
 
-            if is_ai and self.is_blocked():
-                self._send_blocked_response(client)
+            if not self._register_connection(client, is_ai, client=client):
+                if is_ai:
+                    self._send_blocked_response(client)
                 return
 
             up_proxy = None if is_local else _parse_proxy_host_port(self.upstream_resolver())
             if up_proxy is not None and up_proxy[1] == self.port and _is_loopback_host(up_proxy[0]):
                 up_proxy = None
 
-            if up_proxy is not None:
-                upstream = socket.create_connection(up_proxy, timeout=15.0)
-                upstream.sendall(header)
-                if leftover:
-                    upstream.sendall(leftover)
-                self._relay(client, upstream, is_ai=is_ai)
+            if not dest_host:
+                return
+            body_left = None
+            if method != "CONNECT":
+                rel_path = parsed.path or "/"
+                if parsed.query:
+                    rel_path += "?" + parsed.query
+                version = parts[2] if len(parts) >= 3 else "HTTP/1.1"
+                authority = f"[{dest_host}]" if ":" in dest_host else dest_host
+                if dest_port != (443 if parsed.scheme == "https" else 80):
+                    authority += f":{dest_port}"
+                request_target = (target if parsed.hostname else f"http://{authority}{rel_path}") if up_proxy else rel_path
+                request_line = f"{method} {request_target} {version}".encode("latin-1")
+                header, body_left = _prepare_plain_request(header, request_line, authority.encode("latin-1"))
+                leftover = leftover[:body_left]
+                body_left -= len(leftover)
+
+            upstream = socket.create_connection(up_proxy or (dest_host, dest_port), timeout=15.0)
+            if not self._register_connection(upstream, is_ai, client=client):
+                return
+            if method == "CONNECT" and not up_proxy:
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             else:
-                if not dest_host:
-                    return
-                upstream = socket.create_connection((dest_host, dest_port), timeout=15.0)
-                if method == "CONNECT":
-                    client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    if leftover:
-                        upstream.sendall(leftover)
-                else:
-                    parsed = urllib.parse.urlsplit(target)
-                    rel_path = parsed.path or "/"
-                    if parsed.query:
-                        rel_path += "?" + parsed.query
-                    version = parts[2] if len(parts) >= 3 else "HTTP/1.1"
-                    rest_headers = header.split(b"\r\n", 1)[1] if b"\r\n" in header else b"\r\n"
-                    rebuilt = f"{method} {rel_path} {version}\r\n".encode("latin-1") + rest_headers
-                    upstream.sendall(rebuilt)
-                    if leftover:
-                        upstream.sendall(leftover)
-                self._relay(client, upstream, is_ai=is_ai)
+                upstream.sendall(header)
+            if leftover:
+                upstream.sendall(leftover)
+            self._relay(client, upstream, body_left)
         except Exception:
             try:
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             except Exception:
                 pass
         finally:
-            if upstream:
-                try:
-                    upstream.close()
-                except Exception:
-                    pass
-            try:
-                client.close()
-            except Exception:
-                pass
+            with self._lock:
+                for sock in (client, upstream):
+                    self._all_sockets.discard(sock)
+                    self._active_ai_sockets.discard(sock)
+            if upstream is not None:
+                _close_socket(upstream)
+            _close_socket(client)

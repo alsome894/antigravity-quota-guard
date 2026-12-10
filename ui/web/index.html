@@ -684,7 +684,7 @@ window.openModal = (id) => $(id).classList.add("open");
 window.closeModal = (id) => $(id).classList.remove("open");
 
 function statusText(st) {
-  return { normal: "正常", warning: "预警", sprint: "🚀 冲刺", exhausted: "已耗尽", account_exhausted: "账号耗尽" }[st] || "同步中";
+  return { normal: "正常", warning: "预警", sprint: "🚀 冲刺", exhausted: "已耗尽", account_exhausted: "账号耗尽", stale: "待同步" }[st] || "同步中";
 }
 function statusColor(st) {
   return { normal: "var(--green)", warning: "var(--amber)", sprint: "var(--purple)", exhausted: "var(--red)", account_exhausted: "var(--red)" }[st] || "var(--muted)";
@@ -832,7 +832,8 @@ function render() {
     if (grp.started_mid_cycle && acct.member_count > 1 && grp.my_used_pct < 0.05 && grp.others_used_pct >= 0.5) {
       $("attrHint").textContent = `自本次启用起独立计本机 · 此前 ${grp.others_used_pct.toFixed(1)}% 已归他人/历史（本人用过可点校准）`;
     } else {
-      $("attrHint").textContent = `${reqNote}本机日志精准计本人 · 官方实时同步全组余量`;
+      const pendingNote = grp.my_pending_pct >= 0.05 ? ` · 含待结算 ~${grp.my_pending_pct.toFixed(1)}%` : "";
+      $("attrHint").textContent = `${reqNote}本机日志精准计本人 · 官方实时同步全组余量${pendingNote}`;
     }
   } else {
     $("heroBadge").className = "badge b-neutral";
