@@ -1,6 +1,4 @@
-"""Comprehensive unit & integration tests for v2.1 Hybrid Auto-Calibrating Engine,
-Multi-Account Cache & Resume, Targeted AI Proxy Gate, and Lightweight TranscriptLedger.
-"""
+"""Tests for Gemini quota accounting and Windows runtime safeguards."""
 
 from __future__ import annotations
 
@@ -26,26 +24,20 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import app as dashboard
-from core.config import ConfigStore, make_default_account
+from core.config import APP_VERSION, DEFAULT_GEMINI_WEEKLY_BUDGET, GEMINI_GROUP, ConfigStore, make_default_account
 from core.diagnostics import DiagnosticLogger, sanitize_config, sanitize_state, sanitize_text
 from core.enforcer import ExternalEnforcer
 from core.engine import (
-    PRICING_VERSION,
-    SETTLEMENT_LAG_SEC,
+    WEEK_SECONDS,
     QuotaEngine,
     compute_personal_cap_pct,
-    evaluate_group_dual_source,
+    evaluate_gemini_quota,
     parse_iso_utc,
 )
 from core.proxy_gate import LocalProxyGate, _parse_proxy_host_port, is_ai_upstream_host
 from core.quota_provider import _run_single_process, fetch_snapshot_file, parse_agy_usage_json
-from core.transcript_ledger import (
-    GEMINI_GROUP,
-    THIRD_PARTY_GROUP,
-    TranscriptLedger,
-    classify_model_group,
-    estimate_turn_cost_usd,
-)
+from core.transcript_ledger import TranscriptLedger, is_gemini_model, resolve_gemini_weights
+
 
 SAMPLE_AGY_JSON = {
     "conversation_id": "",
@@ -118,16 +110,21 @@ def _test_temp_dir():
             shutil.rmtree(folder)
 
 
-class TestHybridQuotaGuardV21(unittest.TestCase):
+class TestGeminiQuotaGuard(unittest.TestCase):
     def test_fair_share_1_to_6_members(self) -> None:
         self.assertAlmostEqual(compute_personal_cap_pct(1, 5.0), 95.0)
         self.assertAlmostEqual(compute_personal_cap_pct(5, 5.0), 19.0)
         self.assertAlmostEqual(compute_personal_cap_pct(6, 4.0), 16.0)
 
     def test_transcript_ledger_incremental_and_retention(self) -> None:
-        self.assertEqual(classify_model_group("gemini-4-neon-xhigh"), GEMINI_GROUP)
-        self.assertEqual(classify_model_group("claude-opus-5-5-high"), THIRD_PARTY_GROUP)
-        self.assertAlmostEqual(estimate_turn_cost_usd("gemini-4-neon-xhigh", 1_000_000, 0, 0), 1.5, places=4)
+        self.assertTrue(is_gemini_model("models/gemini-4-neon-xhigh"))
+        self.assertFalse(is_gemini_model("gemini-4-neon-claude"))
+        self.assertEqual(resolve_gemini_weights("gemini-4-neon-xhigh"), (1.5, 9.0, 0.075))
+        self.assertEqual(resolve_gemini_weights("orchestrator-carbon"), (2.0, 12.0, 0.10))
+        self.assertEqual(resolve_gemini_weights("gemini-2.5-flash-lite"), (0.10, 0.40, 0.01))
+        for model in ("", "claude-opus-5", "gpt-5", "orchestrator-o3-preview", "gemini-unknown", "unknown"):
+            with self.subTest(model=model):
+                self.assertIsNone(resolve_gemini_weights(model))
 
         with _test_temp_dir() as td:
             home = Path(td)
@@ -146,152 +143,7 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             self.assertEqual(tl.scan_incremental(now_ts=now_ts), 1)
             s = tl.summarize(group_name=GEMINI_GROUP, windows=[(0.0, None)])
             self.assertEqual(s["requests"], 1)
-            self.assertAlmostEqual(s["cost_usd"], 1.5, places=3)
-
-    def test_first_install_mid_cycle_does_not_swallow_others_initial_usage(self) -> None:
-        """Reproduces real shared-group install: others already used 5% & PC has prior logs -> MUST NOT charge prior logs to user!"""
-        with _test_temp_dir() as td:
-            home = Path(td)
-            tl = TranscriptLedger(user_home=home)
-            t_install = datetime(2026, 12, 9, 10, 0, 0, tzinfo=timezone.utc).timestamp()
-
-            # Earlier in the week (before install / on another account), this PC logged $15.0 (10M neon input)
-            _write_transcript_lines(
-                home, "conv-pre-install",
-                [{"step_index": 1, "created_at": "2026-12-09T02:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 10_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
-            )
-            tl.scan_incremental(now_ts=t_install)
-
-            acct = make_default_account()  # N=5, B=5%, cap=$480 auto
-            grp_init = {
-                "name": GEMINI_GROUP,
-                "buckets": [{"window": "weekly", "remaining_pct": 95.0, "reset_time": "2026-12-15T12:15:17Z"}],
-            }
-            led, m1, _ = evaluate_group_dual_source(
-                account=acct, group_dict=grp_init, ledger=None, transcript_ledger=tl,
-                is_active_account=True, now_ts=t_install, record_official_sample=True,
-            )
-            self.assertTrue(m1["started_mid_cycle"])
-            self.assertAlmostEqual(m1["my_used_pct"], 0.0, places=2)
-            self.assertAlmostEqual(m1["others_used_pct"], 5.0, places=2)
-
-            # After install: user spends $9.6 (= 2.0% of $480), while other family members ALSO spend 3.0%
-            # Official drops 95.0% -> 90.0% (total used = 10.0%: 2.0% me + 8.0% others)
-            _write_transcript_lines(
-                home, "conv-after-install",
-                [{"step_index": 1, "created_at": "2026-12-09T11:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 6_400_000, "output_tokens": 0, "cache_read_tokens": 0}],
-            )
-            tl.scan_incremental(now_ts=t_install + 3600)
-            grp_later = {
-                "name": GEMINI_GROUP,
-                "buckets": [{"window": "weekly", "remaining_pct": 90.0, "reset_time": "2026-12-15T12:15:17Z"}],
-            }
-            for elapsed in (3600 + SETTLEMENT_LAG_SEC, 3660 + SETTLEMENT_LAG_SEC):
-                led, m2, _ = evaluate_group_dual_source(
-                    account=acct, group_dict=grp_later, ledger=led, transcript_ledger=tl,
-                    is_active_account=True, now_ts=t_install + elapsed, record_official_sample=True,
-                )
-            self.assertAlmostEqual(m2["my_used_pct"], 2.0, places=2)
-            self.assertAlmostEqual(m2["others_used_pct"], 8.0, places=2)
-            self.assertAlmostEqual(m2["weekly_remaining_pct"], 90.0, places=2)
-            self.assertAlmostEqual(m2["effective_capacity_usd"], 480.0, places=1)
-
-    def test_physical_conservation_auto_calibration_fixes_underestimated_capacity(self) -> None:
-        """Reproduces today's real scenario: $180 initial prior, user spends $22.5 while official only drops 4.8%."""
-        with _test_temp_dir() as td:
-            home = Path(td)
-            tl = TranscriptLedger(user_home=home)
-
-            acct = make_default_account()
-            acct["member_count"] = 5
-            acct["reserve_buffer_pct"] = 5.0
-            acct["capacity_mode"] = "auto"
-            acct["weekly_capacity_usd"] = 180.0  # Intentionally underestimated prior!
-            t0 = datetime(2026, 12, 9, 4, 0, 0, tzinfo=timezone.utc).timestamp()
-
-            def grp(w_pct: float):
-                return {
-                    "name": GEMINI_GROUP,
-                    "buckets": [{"window": "weekly", "remaining_pct": w_pct, "reset_time": "2026-12-15T12:15:17Z"}],
-                }
-
-            # Anchor at 94.8%
-            led, m, _ = evaluate_group_dual_source(
-                account=acct, group_dict=grp(94.8), ledger=None, transcript_ledger=tl,
-                is_active_account=True, now_ts=t0, record_official_sample=True,
-            )
-            self.assertAlmostEqual(m["effective_capacity_usd"], 180.0)
-
-            # User spends $22.50 locally (15M neon input @ $1.50/M), while official only drops 94.8% -> 90.0% (-4.8%)
-            _write_transcript_lines(
-                home,
-                "conv-real",
-                [
-                    {"step_index": 1, "created_at": "2026-12-09T06:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 15_000_000, "output_tokens": 0, "cache_read_tokens": 0},
-                ],
-            )
-            tl.scan_incremental(now_ts=t0 + 7200)
-
-            # Stale 5-second local recompute (record_official_sample=False) MUST NOT falsely spike capacity!
-            led_stale, m_stale, _ = evaluate_group_dual_source(
-                account=acct, group_dict=grp(94.8), ledger=led, transcript_ledger=tl,
-                is_active_account=True, now_ts=t0 + 7100, record_official_sample=False,
-            )
-            self.assertAlmostEqual(m_stale["effective_capacity_usd"], 180.0)
-
-            # Feed 3 official readings around 90.0% (with ±0.6% shard jitter)
-            for w in (89.5, 90.5, 90.0):
-                led, m, _ = evaluate_group_dual_source(
-                    account=acct, group_dict=grp(w), ledger=led, transcript_ledger=tl,
-                    is_active_account=True, now_ts=t0 + 7200 + SETTLEMENT_LAG_SEC, record_official_sample=True,
-                )
-
-            # With SHARD_TOLERANCE_PCT=1.2%, proven lower bound raises $180 -> ~$375–$410 (safely below real ~$480)
-            self.assertGreaterEqual(m["effective_capacity_usd"], 370.0)
-            self.assertLessEqual(m["effective_capacity_usd"], 480.0)
-            # So my_used_pct is ~5.5%–6.1% instead of bogus 12.5%!
-            self.assertLessEqual(m["my_used_pct"], 6.2)
-
-    def test_legacy_migrated_ledger_resyncs_anchor_without_spiking(self) -> None:
-        """Migrating a v2.0 ledger with historical local spend + stale anchor must resync instead of spiking capacity."""
-        with _test_temp_dir() as td:
-            home = Path(td)
-            tl = TranscriptLedger(user_home=home)
-            t0 = datetime(2026, 12, 9, 4, 0, 0, tzinfo=timezone.utc).timestamp()
-            _write_transcript_lines(
-                home, "conv-old",
-                [{"step_index": 1, "created_at": "2026-12-09T05:00:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 10_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
-            )
-            tl.scan_incremental(now_ts=t0 + 7200)
-
-            acct = make_default_account()
-            acct["member_count"] = 5
-            acct["capacity_mode"] = "auto"
-            acct["weekly_capacity_usd"] = 480.0
-            legacy_ledger = {
-                "cycle_reset_time": "2026-12-15T12:15:17Z",
-                "cycle_start_ts": t0 - 86400,
-                "tracking_windows": [[t0, None]],
-                "calibration_offset_pct": 0.0,
-                "cal_anchor_official_rem": 89.5,
-                "cal_anchor_local_usd": 0.0,  # Mismatched v2.0 anchor!
-                "auto_capacity_usd": 480.0,
-                "recent_official_rems": [89.5],
-                "last_official_weekly_pct": 89.5,
-                "last_update_ts": t0 + 7000,
-            }
-            grp = {
-                "name": GEMINI_GROUP,
-                "buckets": [{"window": "weekly", "remaining_pct": 89.9, "reset_time": "2026-12-15T12:15:17Z"}],
-            }
-            new_led, m, _ = evaluate_group_dual_source(
-                account=acct, group_dict=grp, ledger=legacy_ledger, transcript_ledger=tl,
-                is_active_account=True, now_ts=t0 + 7200, record_official_sample=True,
-            )
-            self.assertTrue(new_led.get("cal_anchor_synced"))
-            self.assertAlmostEqual(new_led["cal_anchor_local_usd"], 15.0, places=2)
-            # Capacity MUST stay at 480.0 instead of spiking to $1000+!
-            self.assertAlmostEqual(m["effective_capacity_usd"], 480.0, places=1)
+            self.assertAlmostEqual(s["units"], 1.5, places=3)
 
     def test_multi_account_switch_caches_old_and_resumes_on_return(self) -> None:
         """Switching Account A -> Account B -> Account A preserves & reuses Account A's exact prior record!"""
@@ -321,23 +173,24 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                     target["last_snapshot"] = snap_dict
                     ledgers = target.setdefault("ledgers", {})
                     for g in snap_dict["groups"]:
-                        nl, _, _ = evaluate_group_dual_source(
+                        nl, _, _ = evaluate_gemini_quota(
                             account=target, group_dict=g, ledger=ledgers.get(g["name"]),
                             transcript_ledger=eng.default_transcript, is_active_account=True,
-                            now_ts=now_ts, allow_mutate_windows=True, record_official_sample=True,
+                            now_ts=now_ts, allow_mutate_windows=True,
                         )
                         ledgers[g["name"]] = nl
                 store.update_config(_apply)
-                eng._recompute_from_cache()
+                with patch("core.engine.time.time", return_value=now_ts):
+                    eng._recompute_from_cache()
                 return eng.get_dashboard_state()["active_account"]["primary"]
 
-            # 1. Start on Account A (reset Dec 15), spend $9.6 (= 2.0% of $480 -> 6.4M neon input @ $1.5/M)
+            # 1. Start on Account A (reset Dec 15), spend 12 units (2.0% of 600)
             p_a1 = fake_poll(95.0, "2026-12-15T12:15:17Z", t0)
             self.assertAlmostEqual(p_a1["my_used_pct"], 0.0, places=2)
 
             _write_transcript_lines(
                 home, "conv-a",
-                [{"step_index": 1, "created_at": "2026-12-09T04:10:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 6_400_000, "output_tokens": 0, "cache_read_tokens": 0}],
+                [{"step_index": 1, "created_at": "2026-12-09T04:10:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 8_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
             )
             p_a2 = fake_poll(93.0, "2026-12-15T12:15:17Z", t0 + 900)
             self.assertAlmostEqual(p_a2["my_used_pct"], 2.0, places=2)
@@ -346,10 +199,10 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             p_b1 = fake_poll(80.0, "2026-12-13T04:29:05Z", t0 + 1000)
             self.assertAlmostEqual(p_b1["my_used_pct"], 0.0, places=2)
 
-            # While on Account B, user spends $19.2 (= 4.0% of $480 -> 12.8M neon input) -> MUST count on B ONLY!
+            # While on Account B, user spends 24 units (4.0% of 600) -> MUST count on B ONLY!
             _write_transcript_lines(
                 home, "conv-b",
-                [{"step_index": 1, "created_at": "2026-12-09T04:30:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 12_800_000, "output_tokens": 0, "cache_read_tokens": 0}],
+                [{"step_index": 1, "created_at": "2026-12-09T04:30:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 16_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
             )
             p_b2 = fake_poll(76.0, "2026-12-13T04:29:05Z", t0 + 2000)
             self.assertAlmostEqual(p_b2["my_used_pct"], 4.0, places=2)
@@ -358,10 +211,10 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             p_a3 = fake_poll(93.0, "2026-12-15T12:15:17Z", t0 + 2500)
             self.assertAlmostEqual(p_a3["my_used_pct"], 2.0, places=2)
 
-            # Spend another $4.8 (+1.0% -> 3.2M neon input) on Account A -> total on Account A is now 3.0%!
+            # Spend another 6 units (+1.0%) on Account A -> total on Account A is now 3.0%!
             _write_transcript_lines(
                 home, "conv-a",
-                [{"step_index": 2, "created_at": "2026-12-09T04:50:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 3_200_000, "output_tokens": 0, "cache_read_tokens": 0}],
+                [{"step_index": 2, "created_at": "2026-12-09T04:50:00Z", "model": "gemini-4-neon-xhigh", "input_tokens": 4_000_000, "output_tokens": 0, "cache_read_tokens": 0}],
                 append=True,
             )
             p_a4 = fake_poll(92.0, "2026-12-15T12:15:17Z", t0 + 3200)
@@ -409,7 +262,8 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                     "active_account": {
                         "name": "家庭主账号",
                         "enforcement_mode": "interrupt",
-                        "primary": {"group_name": GEMINI_GROUP, "status": "exhausted", "is_sprint": False},
+                        "primary": {"group_name": GEMINI_GROUP, "status": "exhausted", "is_sprint": False,
+                                    "quota_data_reliable": True},
                     }
                 }
             )
@@ -434,7 +288,8 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                     "active_account": {
                         "name": "家庭主账号",
                         "enforcement_mode": "remind",
-                        "primary": {"group_name": GEMINI_GROUP, "status": "exhausted", "is_sprint": False},
+                        "primary": {"group_name": GEMINI_GROUP, "status": "exhausted", "is_sprint": False,
+                                    "quota_data_reliable": True},
                     }
                 }
             )
@@ -448,13 +303,91 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
         acct["member_count"] = 1
         acct["reserve_buffer_pct"] = 5.0
         snap = parse_agy_usage_json(SAMPLE_AGY_JSON).to_dict()
-        _, m, _ = evaluate_group_dual_source(
+        ledger, metrics, _ = evaluate_gemini_quota(
             account=acct, group_dict=snap["groups"][0], ledger=None,
             transcript_ledger=None, is_active_account=True, now_ts=1796790000.0,
         )
-        self.assertEqual(m["status"], "normal")
-        self.assertAlmostEqual(m["my_used_pct"], 20.0, places=2)
-        self.assertAlmostEqual(m["five_h_remaining_pct"], 0.0, places=2)
+        self.assertEqual(metrics["status"], "normal")
+        self.assertAlmostEqual(metrics["my_used_pct"], 20.0, places=2)
+        self.assertEqual(metrics["five_h_remaining_pct"], 0.0)
+        gate = Mock()
+        ExternalEnforcer(proxy_gate=gate).sync_gate_from_state({"active_account": dict(acct, primary=metrics)})
+        gate.set_blocked.assert_called_once_with(False, reason="")
+        ledger.update(manual_anchor_pct=23.0, manual_anchor_official_rem=82.0)
+        _, anchored, _ = evaluate_gemini_quota(
+            account=acct, group_dict=snap["groups"][0], ledger=ledger,
+            transcript_ledger=None, is_active_account=True, now_ts=1796790000.0,
+        )
+        self.assertEqual(anchored["my_used_pct"], 25.0)
+
+    def test_sync_tray_with_missing_quota_percentages(self) -> None:
+        app = dashboard.QuotaGuardApp.__new__(dashboard.QuotaGuardApp)
+        app.tray = Mock()
+        app.proxy_gate = Mock()
+        app.proxy_gate.is_blocked.return_value = False
+        app._sync_tray({"active_account": {"primary": {
+            "status": "stale", "local_available_pct": None, "weekly_remaining_pct": None,
+        }}})
+        app.tray.update.assert_called_once_with(
+            "stale", "Antigravity 额度管家 | 本人可用: 0.0% | 周剩: --%",
+        )
+
+    def test_handle_alert_with_missing_quota_percentages(self) -> None:
+        for status, level in (("sprint", "info"), ("warning", "warning"), ("exhausted", "error")):
+            with self.subTest(status=status):
+                balloon = Mock()
+                diagnostics = Mock()
+                enforcer = ExternalEnforcer(
+                    notify_balloon=balloon, diagnostics=diagnostics, sound_enabled_fn=lambda: False,
+                )
+                enforcer.handle_alert({"id": "acct-default", "enforcement_mode": "remind"}, {
+                    "status": status, "local_available_pct": None, "weekly_remaining_pct": None,
+                })
+                balloon.assert_called_once()
+                self.assertIn("--%", balloon.call_args.args[1])
+                self.assertEqual(balloon.call_args.args[2], level)
+                if status == "warning":
+                    self.assertIn("0.0%", balloon.call_args.args[1])
+                else:
+                    log = diagnostics.info if status == "sprint" else diagnostics.warning
+                    self.assertIsNone(log.call_args.kwargs["weekly_rem_pct"])
+
+    def test_diagnostics_summary_with_legacy_and_current_polls(self) -> None:
+        with _test_temp_dir() as folder:
+            diag = DiagnosticLogger(Path(folder))
+            legacy_polls = [
+                {"event": "poll", "iso": "legacy", "local_cost_usd": 1.234567},
+                {"event": "poll", "iso": "legacy-null", "local_units": None, "local_cost_usd": 2.345678},
+                {"event": "poll", "iso": "zero", "local_units": 0.0, "local_cost_usd": 3.456789},
+            ]
+            diag.usage_log_path.write_text("".join(json.dumps(record) + "\n" for record in legacy_polls), encoding="utf-8")
+            primary = {
+                "local_units": 4.56789123, "local_uncached_units": 3.45678912,
+                "local_cache_units": 1.11110211, "checkpoint_units": 2.3456789,
+                "my_used_pct": 12.3456789, "local_available_pct": 45.6789123,
+                "weekly_remaining_pct": 78.9123456, "five_h_remaining_pct": 99.1234567,
+            }
+            diag.record_usage("poll", quota_metrics=primary)
+            current = json.loads(diag.usage_log_path.read_text(encoding="utf-8").splitlines()[-1])
+            expected = {
+                "local_units": 4.5679, "local_uncached_units": 3.4568, "local_cache_units": 1.1111,
+                "checkpoint_units": 2.3457, "my_used_pct": 12.346, "local_avail_pct": 45.68,
+                "weekly_rem_pct": 78.912, "five_h_rem_pct": 99.123,
+            }
+            self.assertEqual({key: current[key] for key in expected}, expected)
+
+            state = {"active_account": {"primary": primary}}
+            summary = diag.build_summary_markdown(state, {})
+            self.assertIn("官方周剩：`78.9%` | 官方 5h 剩：`99.1%`", summary)
+            self.assertIn("本人已用：`12.35%` | 本人可用：`45.7%`", summary)
+            for label, units in (("legacy", "1.2346"), ("legacy-null", "2.3457"), ("zero", "0.0000")):
+                self.assertIn(f"{label} [poll] weekly=- 5h=- my=- avail=- units={units}", summary)
+            self.assertIn("[poll] weekly=78.9% 5h=99.1% my=12.35% avail=45.7% units=4.5679", summary)
+
+            primary.update({key: None for key in ("my_used_pct", "local_available_pct", "weekly_remaining_pct", "five_h_remaining_pct")})
+            summary = diag.build_summary_markdown(state, {})
+            self.assertIn("官方周剩：`-` | 官方 5h 剩：`-`", summary)
+            self.assertIn("本人已用：`-` | 本人可用：`-`", summary)
 
     def test_diagnostics_logging_redaction_and_zip_export(self) -> None:
         with _test_temp_dir() as td:
@@ -483,12 +416,13 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                 "poll",
                 account_id="acct-default",
                 group=GEMINI_GROUP,
-                weekly_rem_pct=88.5,
-                five_h_rem_pct=94.2,
-                my_used_pct=2.2,
-                local_cost_usd=9.9,
-                effective_cap_usd=450.0,
-                status="normal",
+                quota_metrics={
+                    "weekly_remaining_pct": 88.5, "five_h_remaining_pct": 94.2,
+                    "my_used_pct": 2.2, "local_available_pct": 88.4, "local_units": 9.9,
+                    "weekly_budget_units": 600.0, "checkpoint_requests": 8, "step_collisions": 1,
+                    "local_uncached_units": 9.5, "local_cache_units": 0.4, "ignored_requests": 2,
+                    "status": "normal", "is_sprint": False, "quota_data_reliable": True,
+                },
             )
 
             stats = diag.get_stats()
@@ -496,7 +430,7 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
             self.assertEqual(stats["recent_error_count"], 1)
 
             cfg = {
-                "schema_version": 5,
+                "schema_version": 8,
                 "proxy": {"mode": "custom", "custom_url": "http://u:pass@127.0.0.1:7897"},
                 "launcher": {"agy_path": r"C:\Users\AliceReal\.gemini\bin\agy.exe"},
                 "accounts": [
@@ -531,13 +465,10 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                         "weekly_remaining_pct": 88.5,
                         "five_h_remaining_pct": 94.2,
                         "my_used_pct": 2.2,
-                        "others_used_pct": 9.3,
                         "local_available_pct": 88.4,
-                        "local_cost_usd": 9.9,
+                        "local_units": 9.9,
                         "local_requests": 100,
-                        "capacity_mode": "auto",
-                        "effective_capacity_usd": 450.0,
-                        "suggested_capacity_usd": 437.2,
+                        "weekly_budget_units": 600.0,
                     },
                 },
                 "proxy_gate": {"running": True, "blocked": False, "blocked_count": 0},
@@ -550,6 +481,14 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
                     names,
                     {"summary.md", "config_sanitized.json", "state_sanitized.json", "app.log", "usage_history.jsonl"},
                 )
+                usage = json.loads(zf.read("usage_history.jsonl"))
+                self.assertEqual(usage["local_cache_units"], 0.4)
+                self.assertEqual(usage["local_avail_pct"], 88.4)
+                self.assertEqual(usage["checkpoint_requests"], 8)
+                self.assertEqual(usage["step_collisions"], 1)
+                self.assertEqual(usage["ignored_requests"], 2)
+                self.assertTrue(usage["quota_data_reliable"])
+                self.assertIn("units=9.9000 budget=600.0", zf.read("summary.md").decode("utf-8"))
                 for name in names:
                     content = zf.read(name).decode("utf-8")
                     self.assertNotIn("AliceReal", content, f"Leaked username in {name}")
@@ -605,7 +544,7 @@ class TestHybridQuotaGuardV21(unittest.TestCase):
         self.assertLessEqual(handle_count(), before)
 
 
-class TestReliabilityV230(unittest.TestCase):
+class TestGeminiReliability(unittest.TestCase):
     NOW = datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp()
 
     @staticmethod
@@ -616,76 +555,109 @@ class TestReliabilityV230(unittest.TestCase):
         return {"name": GEMINI_GROUP, "buckets": [{"window": "weekly", "remaining_pct": rem,
                 "reset_time": reset if reset is not None else self.iso(self.NOW + 86400)}]}
 
-    def sample(self, acct, rem, *, ledger=None, clock=None, transcript=None, reset=None, fresh=True):
-        return evaluate_group_dual_source(
+    def sample(self, acct, rem, *, ledger=None, clock=None, transcript=None, reset=None, fetched=None):
+        return evaluate_gemini_quota(
             account=acct, group_dict=self.group(rem, reset), ledger=ledger, transcript_ledger=transcript,
-            is_active_account=True, now_ts=self.NOW if clock is None else clock, record_official_sample=fresh,
+            is_active_account=True, now_ts=self.NOW if clock is None else clock, snapshot_fetched_ts=fetched,
         )
 
     def turn(self, ts, step, tokens):
         return {"step_index": step, "created_at": self.iso(ts), "model": "gemini-4-neon-xhigh", "input_tokens": tokens}
 
-    def test_pending_spend_and_shard_bounce_do_not_shrink_others(self) -> None:
+    def test_checkpoint_inheritance_and_step_collisions(self) -> None:
         with _test_temp_dir() as td:
             root = Path(td)
-            tl = TranscriptLedger(root)
-            acct = make_default_account()
-            t0 = self.NOW
-            led, _, _ = self.sample(acct, 21.57, transcript=tl)
-            _write_transcript_lines(root, "family", [self.turn(t0 + 10, 1, 8_000_000)])
-            tl.scan_incremental(now_ts=t0 + 20)
-            led, pending, _ = self.sample(acct, 22.17, ledger=led, clock=t0 + 60, transcript=tl)
-            self.assertEqual(pending["others_used_pct"], 78.43)
-            self.assertEqual(pending["my_pending_pct"], pending["my_used_pct"])
-            self.assertGreater(pending["my_pending_pct"], 0)
-            led, settled, _ = self.sample(acct, 21.57, ledger=led, clock=t0 + 2710, transcript=tl)
-            self.assertEqual(settled["others_used_pct"], pending["others_used_pct"])
-            self.assertEqual(settled["my_pending_pct"], 0)
-            for clock in (t0 + 2800, t0 + 2900):
-                led, burned, _ = self.sample(acct, 15.0, ledger=led, clock=clock, transcript=tl)
-            self.assertGreater(burned["others_used_pct"], settled["others_used_pct"])
+            ledger = TranscriptLedger(root)
+            now = int(time.time())
+            _write_transcript_lines(root, "mixed", [{"model": "orchestrator-neon"}])
+            self.assertEqual(ledger.scan_incremental(now_ts=now), 0)
+            first = dict(self.turn(now, 1, 1_000_000), model="", type="CHECKPOINT", source="SYSTEM",
+                         output_tokens=100_000, thinking_tokens=100_000, cache_read_tokens=1_000_000)
+            _write_transcript_lines(root, "mixed", [
+                first, first, dict(first, created_at=self.iso(now + 1)),
+                dict(first, input_tokens=2_000_000), dict(first, created_at=self.iso(now + 2)),
+                dict(first, thinking_tokens=1),
+                {"model": "claude-opus-5"}, dict(first, step_index=2), dict(first, step_index=2),
+                dict(first, step_index=3, model="unknown-model"), dict(first, step_index=4),
+                self.turn(now, 5, 1_000_000), dict(first, step_index=6, model="gpt-5"),
+                dict(first, step_index=7, model=""),
+            ], append=True)
+            self.assertEqual(ledger.scan_incremental(now_ts=now + 3), 2)
+            stats = ledger.summarize(windows=[(0.0, None)])
+            self.assertEqual(stats["requests"], 2)
+            self.assertEqual(stats["checkpoint_requests"], 1)
+            self.assertEqual(stats["output_tokens"], 200_000)
+            self.assertEqual(stats["ignored_requests"], 5)
+            self.assertEqual(stats["step_collisions"], 3)
+            self.assertAlmostEqual(stats["checkpoint_units"], 3.375)
+            self.assertAlmostEqual(stats["units"], 4.875)
+            self.assertAlmostEqual(stats["uncached_units"], 4.8)
+            self.assertAlmostEqual(stats["cache_units"], 0.075)
+            self.assertEqual(ledger.summarize(group_name="other", windows=[(0.0, None)])["units"], 0)
 
-    def test_capacity_uses_settled_delta_at_exact_cutoff(self) -> None:
+    def test_rewrite_or_replacement_clears_inherited_model(self) -> None:
         with _test_temp_dir() as td:
             root = Path(td)
-            tl = TranscriptLedger(root)
-            t0 = self.NOW
-            acct = make_default_account()
-            acct["weekly_capacity_usd"] = 180.0
-            led, _, _ = self.sample(acct, 94.8, transcript=tl)
-            turn_ts = t0 + 60
-            _write_transcript_lines(root, "settlement", [self.turn(turn_ts, 1, 15_000_000)])
-            tl.scan_incremental(now_ts=turn_ts)
-            led, pending, _ = self.sample(acct, 90, ledger=led, clock=turn_ts + 2400, transcript=tl)
-            self.assertEqual(pending["effective_capacity_usd"], 180)
-            self.assertIsNone(pending["suggested_capacity_usd"])
-            self.assertEqual(pending["my_pending_pct"], 12.5)
-            led, settled, _ = self.sample(acct, 90, ledger=led, clock=turn_ts + SETTLEMENT_LAG_SEC, transcript=tl)
-            self.assertEqual(led["auto_capacity_usd"], 375)
-            self.assertEqual(settled["my_pending_pct"], 0)
-            self.assertAlmostEqual(settled["suggested_capacity_usd"], 468.8)
+            ledger = TranscriptLedger(root)
+            now = time.time()
+            transcript = _write_transcript_lines(root, "rewrite", [self.turn(now, 1, 10)] * 5)
+            self.assertEqual(ledger.scan_incremental(now_ts=now), 1)
+            blank = dict(self.turn(now, 1, 10), model="", type="CHECKPOINT")
+            _write_transcript_lines(root, "rewrite", [blank])
+            self.assertEqual(ledger.scan_incremental(now_ts=now), 0)
+            self.assertEqual(ledger.summarize(windows=[(0, None)])["ignored_requests"], 1)
+            _write_transcript_lines(root, "rewrite", [self.turn(now, 2, 10)], append=True)
+            self.assertEqual(ledger.scan_incremental(now_ts=now), 1)
+            replacement = transcript.with_suffix(".tmp")
+            replacement.write_text((json.dumps(blank) + "\n") * 10, encoding="utf-8")
+            os.replace(replacement, transcript)
+            self.assertEqual(ledger.scan_incremental(now_ts=now), 0)
+            stats = ledger.summarize(windows=[(0, None)])
+            self.assertEqual(stats["requests"], 0)
+            self.assertEqual(stats["ignored_requests"], 1)
 
-    def test_idle_burn_reanchors_and_small_suggestion_is_suppressed(self) -> None:
+    def test_cycle_start_grace_and_mid_cycle_non_backfill(self) -> None:
         with _test_temp_dir() as td:
             root = Path(td)
-            tl = TranscriptLedger(root)
-            acct = make_default_account()
-            led, _, _ = self.sample(acct, 95, transcript=tl)
-            led["suggested_capacity_usd"] = 500
-            t1 = self.NOW + 600
-            led, idle, _ = self.sample(acct, 75, ledger=led, clock=t1, transcript=tl)
-            self.assertEqual(led["cal_anchor_official_rem"], 75)
-            self.assertEqual(led["cal_anchor_local_usd"], 0)
-            self.assertEqual(led["cal_anchor_ts"], t1)
-            self.assertIsNone(idle["suggested_capacity_usd"])
-            _write_transcript_lines(root, "idle", [self.turn(t1 + 1, 1, 7_000_000)])
-            tl.scan_incremental(now_ts=t1 + 1)
-            _, low_hint, _ = self.sample(acct, 65, ledger=led, clock=t1 + 2701, transcript=tl)
-            self.assertIsNone(low_hint["suggested_capacity_usd"])
-            _, valid_hint, _ = self.sample(acct, 73, ledger=led, clock=t1 + 2701, transcript=tl)
-            self.assertEqual(valid_hint["suggested_capacity_usd"], 525)
+            cycle_start = time.time() - 1000
+            reset = self.iso(cycle_start + WEEK_SECONDS)
+            ledger = TranscriptLedger(root)
+            _write_transcript_lines(root, "grace", [
+                self.turn(cycle_start - 61, 1, 1_000_000), self.turn(cycle_start - 3, 2, 1_000_000),
+                self.turn(cycle_start + 60, 3, 1_000_000), self.turn(cycle_start + 62, 4, 1_000_000),
+            ])
+            ledger.scan_incremental()
+            account = make_default_account()
+            _, pristine, _ = self.sample(account, 100.0, clock=cycle_start + 80, transcript=ledger, reset=reset)
+            self.assertEqual(pristine["local_requests"], 3)
+            self.assertFalse(pristine["started_mid_cycle"])
+            _, mid_cycle, _ = self.sample(account, 95.0, clock=cycle_start + 61, transcript=ledger, reset=reset)
+            self.assertEqual(mid_cycle["local_requests"], 1)
+            self.assertTrue(mid_cycle["started_mid_cycle"])
 
-    def test_manual_anchor_survives_first_snapshot_and_capacity_edit(self) -> None:
+    def test_fixed_budget_does_not_drift_with_official_bounces(self) -> None:
+        with _test_temp_dir() as td:
+            root = Path(td)
+            acct = make_default_account()
+            now = time.time()
+            reset = self.iso(now + 5 * 86400)
+            ledger, _, _ = self.sample(acct, 77.0, clock=now, reset=reset)
+            transcript = TranscriptLedger(root)
+            _write_transcript_lines(root, "fixed", [self.turn(now + 10, 1, 40_000_000)])
+            transcript.scan_incremental(now_ts=now + 10)
+            for weekly_rem in (76.88321, 77.44111, 30.0, 90.0, 0.0):
+                ledger, metrics, _ = self.sample(acct, weekly_rem, ledger=ledger, clock=now + 3600,
+                                                  transcript=transcript, reset=reset)
+                self.assertEqual(metrics["weekly_remaining_pct"], weekly_rem)
+                self.assertEqual(metrics["local_units"], 60.0)
+                self.assertEqual(metrics["my_used_pct"], 10.0)
+                self.assertEqual(metrics["weekly_budget_units"], 600.0)
+                for obsolete in ("others_used_pct", "my_pending_pct", "suggested_capacity_usd", "capacity_mode",
+                                 "effective_capacity_usd", "auto_capacity_usd"):
+                    self.assertNotIn(obsolete, metrics)
+                    self.assertNotIn(obsolete, ledger)
+
+    def test_manual_anchor_survives_first_snapshot_and_budget_edit(self) -> None:
         with _test_temp_dir() as td, patch("core.engine.time.time") as clock:
             root = Path(td)
             store = ConfigStore(root / "test-config")
@@ -698,14 +670,18 @@ class TestReliabilityV230(unittest.TestCase):
             clock.return_value += 100
             _write_transcript_lines(root, "manual", [self.turn(clock.return_value, 1, 8_000_000)])
             state = engine.calibrate_usage(aid, GEMINI_GROUP, 13)
-            self.assertEqual(state["active_account"]["primary"]["others_used_pct"], 7)
+            self.assertEqual(state["active_account"]["primary"]["my_used_pct"], 13)
             led = store.get_config()["accounts"][0]["ledgers"][GEMINI_GROUP]
-            self.assertEqual(led["manual_anchor_usd"], 12)
+            self.assertEqual(led["manual_anchor_units"], 12)
             self.assertEqual(led["calibration_offset_pct"], 0)
-            store.update_config(lambda cfg: cfg["accounts"][0].update(capacity_mode="manual", weekly_capacity_usd=1200))
+            store.update_config(lambda cfg: cfg["accounts"][0].update(weekly_budget_units=1200))
             self.assertEqual(engine.recompute_and_notify()["active_account"]["primary"]["my_used_pct"], 13)
+            clock.return_value += 10
+            _write_transcript_lines(root, "manual", [self.turn(clock.return_value, 2, 8_000_000)], append=True)
+            self.assertEqual(engine.trigger_refresh()["active_account"]["primary"]["my_used_pct"], 14)
+            clock.return_value += 1
             state = engine.reset_local_ledger(aid, GEMINI_GROUP)
-            self.assertEqual(state["active_account"]["primary"]["others_used_pct"], 20)
+            self.assertEqual(state["active_account"]["primary"]["my_used_pct"], 0)
 
     def test_invalid_and_out_of_order_transcript_records(self) -> None:
         with _test_temp_dir() as td:
@@ -726,23 +702,19 @@ class TestReliabilityV230(unittest.TestCase):
             self.assertEqual(tl.scan_incremental(now_ts=t0 + 121), 0)
             self.assertEqual(tl.latest_event_ts(), 0)
 
-    def test_sentinel_preserves_capacity_and_rollover_checks_version(self) -> None:
+    def test_sentinel_reset_time_and_weekly_rollover(self) -> None:
         self.assertIsNone(parse_iso_utc("1970-01-01T00:00:00Z"))
         self.assertIsNone(parse_iso_utc("1970-01-02T00:00:00Z"))
-        self.assertEqual(parse_iso_utc("1970-01-02T00:00:01Z"), 86401)
         acct = make_default_account()
-        led, _, _ = self.sample(acct, 50)
-        led["auto_capacity_usd"] = 700
-        unchanged, metrics, rolled = self.sample(acct, 100, ledger=led, reset="1970-01-01T00:00:00Z")
-        self.assertFalse(rolled)
-        self.assertEqual(metrics["effective_capacity_usd"], 700)
-        self.assertEqual(unchanged["cycle_reset_time"], led["cycle_reset_time"])
-        for version, capacity in ((PRICING_VERSION - 1, 480), (PRICING_VERSION, 700)):
-            result, _, rolled = self.sample(acct, 100, ledger=dict(led, pricing_version=version),
-                                           reset=self.iso(self.NOW + 8 * 86400))
-            self.assertTrue(rolled)
-            self.assertEqual(result["auto_capacity_usd"], capacity)
-            self.assertEqual(result["others_confirmed_pct"], 0)
+        reset = self.NOW + 86400
+        ledger, _, _ = self.sample(acct, 70, reset=self.iso(reset))
+        ledger.update(manual_anchor_pct=12, manual_anchor_units=4)
+        ledger, metrics, rolled = self.sample(acct, 100, ledger=ledger, clock=reset + 1,
+                                               reset=self.iso(reset + WEEK_SECONDS))
+        self.assertTrue(rolled)
+        self.assertNotIn("manual_anchor_pct", ledger)
+        self.assertEqual(metrics["my_used_pct"], 0)
+        self.assertEqual(ledger["tracking_windows"], [[reset, None]])
 
     def test_missing_malformed_and_stale_quota_not_enforced(self) -> None:
         for value in (None, "bad", float("nan"), float("inf"), True):
@@ -751,14 +723,20 @@ class TestReliabilityV230(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_agy_usage_json(payload)
         acct = make_default_account()
-        _, missing, _ = evaluate_group_dual_source(
+        _, missing, _ = evaluate_gemini_quota(
             account=acct, group_dict={"name": GEMINI_GROUP, "buckets": [{"window": "5h", "remaining_pct": 0}]},
             ledger=None, transcript_ledger=None, is_active_account=True, now_ts=self.NOW,
         )
-        _, stale, _ = self.sample(dict(acct, last_error="unreachable"), 0, reset=self.iso(self.NOW - 301))
-        for metrics in (missing, stale):
+        _, expired, _ = self.sample(acct, 0, reset=self.iso(self.NOW - 301))
+        _, stale, _ = self.sample(dict(acct, consecutive_errors=3), 90, fetched=self.NOW - 241)
+        _, stale_single, _ = self.sample(dict(acct, last_error="unreachable"), 90, fetched=self.NOW - 361)
+        for metrics in (missing, expired, stale, stale_single):
+            self.assertFalse(metrics["is_sprint"])
             self.assertFalse(metrics["quota_data_reliable"])
             self.assertEqual(metrics["status"], "stale")
+        self.assertEqual(stale["snapshot_age_sec"], 241)
+        for account, age in ((dict(acct, consecutive_errors=3), 240), (dict(acct, last_error="unreachable"), 360), (acct, 1000)):
+            self.assertEqual(self.sample(account, 90, fetched=self.NOW - age)[1]["status"], "sprint")
         gate = LocalProxyGate(upstream_resolver=lambda: None)
         enforcer = ExternalEnforcer(proxy_gate=gate)
         _, sprint, _ = self.sample(acct, 0)
@@ -771,22 +749,35 @@ class TestReliabilityV230(unittest.TestCase):
             enforcer.sync_gate_from_state({"active_account": dict(acct, enabled=enabled, primary=primary)})
             self.assertEqual(gate.is_blocked(), blocked)
 
-    def test_repeated_snapshot_does_not_append_official_sample(self) -> None:
-        with _test_temp_dir() as td, patch("core.engine.probe_ccswitch_status", return_value={}):
+    def test_snapshot_poll_and_recompute_filter_non_gemini_groups(self) -> None:
+        with _test_temp_dir() as td, patch("core.engine.probe_ccswitch_status", return_value={}), \
+                patch("core.engine.time.time", return_value=self.NOW):
             root = Path(td)
             store = ConfigStore(root / "test-config")
+            payload = copy.deepcopy(SAMPLE_AGY_JSON)
+            groups = payload["command"]["data"]["groups"]
+            groups.reverse()
             snapshot_path = root / "snapshot.json"
-            snapshot_path.write_text(json.dumps(SAMPLE_AGY_JSON), encoding="utf-8")
+            snapshot_path.write_text(json.dumps(payload), encoding="utf-8")
             self.assertEqual(fetch_snapshot_file(str(snapshot_path)).fetched_ts,
                              fetch_snapshot_file(str(snapshot_path)).fetched_ts)
             store.update_config(lambda cfg: cfg["accounts"][0].update(
                 provider_type="snapshot_file", provider_config={"snapshot_path": str(snapshot_path)},
             ))
             engine = QuotaEngine(store, user_home=root)
-            for _ in range(4):
-                engine.trigger_refresh()
-            led = store.get_config()["accounts"][0]["ledgers"][GEMINI_GROUP]
-            self.assertEqual(led["recent_official_rems"], [80.0])
+            state = engine.trigger_refresh()
+            account = store.get_config()["accounts"][0]
+            self.assertEqual([g["name"] for g in account["last_snapshot"]["groups"]], [GEMINI_GROUP])
+            self.assertEqual(list(account["ledgers"]), [GEMINI_GROUP])
+            self.assertEqual([g["group_name"] for g in state["active_account"]["groups"]], [GEMINI_GROUP])
+            self.assertEqual(state["active_account"]["primary"]["weekly_budget_units"], 600.0)
+
+            groups.pop()
+            snapshot_path.write_text(json.dumps(payload), encoding="utf-8")
+            state = engine.trigger_refresh()
+            self.assertEqual(state["active_account"]["groups"], [])
+            self.assertEqual(state["active_account"]["primary"]["status"], "stale")
+            self.assertIsNone(state["active_account"]["primary"]["weekly_remaining_pct"])
 
     def test_target_poll_of_inactive_card_does_not_autoswitch(self) -> None:
         with _test_temp_dir() as td, patch("core.engine.probe_ccswitch_status", return_value={}):
@@ -944,23 +935,51 @@ class TestReliabilityV230(unittest.TestCase):
             self.assertEqual(store.get_config(), initial)
             self.assertEqual(store.config_path.read_bytes(), initial_json)
 
-    def test_config_migration_keeps_polling_intervals_and_unsyncs_cached_anchors(self) -> None:
+    def test_v7_to_v8_migration_cleans_current_and_cached_ledgers(self) -> None:
         with _test_temp_dir() as td:
             root = Path(td)
             cfg = ConfigStore(root).get_config()
-            cfg["schema_version"] = 5
+            self.assertEqual(APP_VERSION, "3.0.0")
+            self.assertEqual(cfg["schema_version"], 8)
+            self.assertEqual(cfg["accounts"][0]["weekly_budget_units"], DEFAULT_GEMINI_WEEKLY_BUDGET)
+            cfg["schema_version"] = 7
             intervals = {"poll_interval_sec": 300, "active_poll_interval_sec": 90, "local_scan_interval_sec": 9}
             cfg["ui"].update(intervals)
+            preserved = {
+                "cycle_reset_time": self.iso(self.NOW + 86400), "cycle_start_ts": self.NOW - 86400,
+                "started_mid_cycle": True, "tracking_windows": [[self.NOW - 50, self.NOW - 20], [self.NOW, None]],
+                "manual_anchor_pct": 7.25, "manual_anchor_official_rem": 84.5, "pending_manual_anchor_pct": 7.5,
+                "calibration_offset_pct": 0.2, "last_official_weekly_pct": 83.5, "last_update_ts": self.NOW,
+            }
+            obsolete = dict.fromkeys(("others_confirmed_pct", "auto_capacity_usd", "suggested_capacity_usd",
+                                      "cal_anchor_official_rem", "cal_anchor_local_usd", "cal_anchor_ts",
+                                      "cal_anchor_synced", "recent_official_rems", "pricing_version"), 1)
+            snapshot = parse_agy_usage_json(SAMPLE_AGY_JSON).to_dict()
+            other = "Claude and GPT models"
             active = cfg["accounts"][0]
-            active["ledgers"] = {GEMINI_GROUP: {"cal_anchor_synced": True}}
-            active["cycle_cache"] = {"prior": {"ledgers": copy.deepcopy(active["ledgers"])}}
+            active.update(capacity_mode="manual", weekly_capacity_usd=725.5, primary_group=other,
+                          last_snapshot=snapshot, ledgers={
+                              GEMINI_GROUP: dict(preserved, **obsolete, manual_anchor_usd=34.5), other: {}})
+            active["cycle_cache"] = {"prior": {"last_snapshot": snapshot, "cached_ts": self.NOW, "ledgers": {
+                GEMINI_GROUP: dict(preserved, **obsolete, manual_anchor_usd=20, manual_anchor_units=21), other: {},
+            }}}
+            for mode, value in (("auto", 725.5), ("manual", 180), ("manual", 450), ("manual", 480), ("manual", 9)):
+                cfg["accounts"].append(dict(make_default_account(), capacity_mode=mode, weekly_capacity_usd=value))
             (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
             migrated = ConfigStore(root).get_config()
-            self.assertEqual(migrated["schema_version"], 7)
+            self.assertEqual(migrated, json.loads((root / "config.json").read_text(encoding="utf-8")))
+            self.assertEqual(migrated["schema_version"], 8)
             self.assertEqual({key: migrated["ui"][key] for key in intervals}, intervals)
+            for index, account in enumerate(migrated["accounts"]):
+                self.assertEqual(account["primary_group"], GEMINI_GROUP)
+                self.assertEqual(account["weekly_budget_units"], 600.0 if index else 725.5)
+                self.assertNotIn("capacity_mode", account)
+                self.assertNotIn("weekly_capacity_usd", account)
             active = migrated["accounts"][0]
-            self.assertFalse(active["ledgers"][GEMINI_GROUP]["cal_anchor_synced"])
-            self.assertFalse(active["cycle_cache"]["prior"]["ledgers"][GEMINI_GROUP]["cal_anchor_synced"])
+            for entry, units in ((active, 34.5), (active["cycle_cache"]["prior"], 21)):
+                self.assertEqual(entry["ledgers"], {GEMINI_GROUP: dict(preserved, manual_anchor_units=units)})
+                self.assertEqual([g["name"] for g in entry["last_snapshot"]["groups"]], [GEMINI_GROUP])
+            self.assertEqual(ConfigStore(root).get_config(), migrated)
 
     def test_duplicate_instance_does_not_initialize_config(self) -> None:
         with (patch.object(sys, "argv", ["app.py", "--no-launch-antigravity"]),
@@ -1034,9 +1053,23 @@ class TestReliabilityV230(unittest.TestCase):
                     self.assertEqual(request("GET", "/api/health", host=f"127.0.0.1:{server.server_port}")[0], 200)
                     old_id = app.store.get_config()["active_account_id"]
                     for body in ({"member_count": 0}, {"member_count": 4.5}, {"reserve_buffer_pct": 51},
-                                 {"sprint_hours": -1}, {"sprint_hours": True}):
+                                 {"sprint_hours": -1}, {"sprint_hours": True}, {"weekly_budget_units": 9.9},
+                                 {"weekly_budget_units": 10001}, {"weekly_budget_units": "600"},
+                                 {"weekly_budget_units": True}):
                         self.assertEqual(request("POST", "/api/accounts", body)[0], 400)
                         self.assertEqual(request("PUT", f"/api/accounts/{old_id}", body)[0], 400)
+                    status, _ = request("PUT", f"/api/accounts/{old_id}", {
+                        "weekly_budget_units": 725.5, "primary_group": "other", "capacity_mode": "auto",
+                    })
+                    self.assertEqual(status, 200)
+                    entry = app.store.get_config()["accounts"][0]
+                    self.assertEqual(entry["weekly_budget_units"], 725.5)
+                    self.assertEqual(entry["primary_group"], GEMINI_GROUP)
+                    self.assertNotIn("capacity_mode", entry)
+                    self.assertEqual(request("POST", f"/api/accounts/{old_id}/calibrate", {"group_name": "other", "my_used_pct": 12})[0], 200)
+                    self.assertEqual(request("POST", f"/api/accounts/{old_id}/reset-ledger", {"group_name": "other"})[0], 200)
+                    app.engine.calibrate_usage.assert_called_once_with(old_id, GEMINI_GROUP, 12.0)
+                    app.engine.reset_local_ledger.assert_called_once_with(old_id, GEMINI_GROUP)
                     status, result = request("POST", "/api/accounts", {"activate": True, "member_count": 6,
                                              "reserve_buffer_pct": 50, "sprint_hours": 168})
                     self.assertEqual(status, 201)

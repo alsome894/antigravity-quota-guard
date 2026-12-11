@@ -203,16 +203,6 @@
   .mini-bar { height: 5px; border-radius: 999px; background: var(--track); overflow: hidden; margin-top: 5px; }
   .mini-bar > div { height: 100%; border-radius: 999px; transition: width 0.35s; }
 
-  /* Model Group Switcher */
-  .groups-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
-  .grp-pill {
-    padding: 8px 10px; border-radius: 9px; background: var(--elevated); color: var(--text);
-    border: 1.5px solid var(--border); cursor: pointer; transition: all 0.14s;
-    display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px;
-  }
-  .grp-pill:hover { border-color: var(--border-strong); }
-  .grp-pill.sel { border-color: var(--accent); background: var(--accent-soft); }
-
   /* Right Config Form */
   .field { margin-bottom: 14px; }
   .field-hdr { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
@@ -358,7 +348,7 @@
             <circle class="g-fill" id="gaugeRing" cx="88" cy="88" r="74" stroke-dasharray="464.96" stroke-dashoffset="464.96" />
           </svg>
           <div class="g-center">
-            <div class="g-label" id="gLabel">本人周可用</div>
+            <div class="g-label" id="gLabel">本人份额剩余</div>
             <div class="g-val num" id="gVal">--%</div>
             <div class="g-sub num" id="gSub">--</div>
           </div>
@@ -368,14 +358,14 @@
       <div class="stats-3">
         <div class="stat-box">
           <div class="stat-k">
-            <span>本人周已用</span>
+            <span>本人周已用（估算）</span>
             <button class="btn btn-sm" id="btnOpenCal" style="padding:1px 6px;font-size:10.5px">校准</button>
           </div>
           <div class="stat-v num" id="stMyUsed">0.00%</div>
           <div class="stat-s num" id="stMyCap">周配额 --%</div>
         </div>
         <div class="stat-box">
-          <div class="stat-k"><span>账号周总剩</span></div>
+          <div class="stat-k"><span>账号周总剩（官方）</span></div>
           <div class="stat-v num" id="stWeekly">--%</div>
           <div class="stat-s" id="stWeeklyReset">刷新: --</div>
         </div>
@@ -387,7 +377,6 @@
         </div>
       </div>
 
-      <div class="groups-row" id="groupsRow"></div>
     </section>
 
     <!-- Right: Concise Local Family Settings Card -->
@@ -462,7 +451,7 @@
       </div>
 
       <div class="cfg-footer">
-        <span id="attrHint">自动区分他人消耗 · 周刷新自动重置</span>
+        <span id="attrHint">本机 Gemini 日志独立计本人 · 官方余量原样同步，互不干扰</span>
         <button class="btn btn-sm" id="btnTestAlert">测试提醒</button>
       </div>
     </section>
@@ -514,24 +503,6 @@
     </div>
 
     <div class="field" style="margin-top:10px">
-      <div class="field-hdr">
-        <span>账号 100% 周容量校准（等效美元 $）</span>
-        <span id="capSuggestWrap" style="display:none">
-          <button class="btn btn-sm" id="btnApplySuggestedCap" style="padding:1px 7px;font-size:11px">采用实测</button>
-        </span>
-      </div>
-      <div class="seg-row" id="capPresetRow" style="margin-bottom:6px">
-        <button class="seg" data-mode="auto" data-val="480">自动校准</button>
-        <button class="seg" data-mode="manual" data-val="180">Pro ($180)</button>
-        <button class="seg" data-mode="manual" data-val="480">Ultra ($480)</button>
-      </div>
-      <div class="row">
-        <input type="number" class="inp num" id="setWeeklyCapUsd" min="10" max="5000" step="10" value="480" style="width:110px" />
-        <span style="font-size:11.5px;color:var(--text-2)" id="capEffHint">自动按官方净降幅防高估校正（1人独享直读官方）</span>
-      </div>
-    </div>
-
-    <div class="field" style="margin-top:10px">
       <div class="field-hdr"><span>上游代理模式（兼容 Clash Verge / CC Switch 代理）</span></div>
       <select id="setProxyMode">
         <option value="auto">自动检测（环境变量 → Clash Verge → CC Switch，超时自动重试）</option>
@@ -552,6 +523,15 @@
       <div class="field-hdr"><span>官方 agy.exe 路径</span></div>
       <input type="text" class="inp mono" id="setAgyCli" />
     </div>
+
+    <details class="field" id="weeklyBudgetSettings">
+      <summary style="cursor:pointer">高级：Gemini 固定周基准（默认内置 600 单位，通常无需调整）</summary>
+      <div class="row" style="margin-top:8px">
+        <input type="number" class="inp num" id="setWeeklyBudgetUnits" aria-label="Gemini 固定周基准" min="10" max="10000" step="any" required value="600" style="width:110px" />
+        <button class="btn btn-sm" id="btnDefaultBudget">恢复默认 (600)</button>
+      </div>
+      <div class="toggle-sub">家庭成员保持默认一致即可；程序不会自动漂移此基准。</div>
+    </details>
 
     <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
       <div class="field-hdr"><span>一键创建无黑框桌面快捷方式（不覆盖原官方快捷方式）</span></div>
@@ -657,8 +637,8 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+const DEFAULT_WEEKLY_BUDGET = 600;
 let state = null;
-let selectedGroup = null;
 let debounceTimer = null;
 
 function esc(s) {
@@ -683,8 +663,9 @@ async function api(url, opts = {}) {
 window.openModal = (id) => $(id).classList.add("open");
 window.closeModal = (id) => $(id).classList.remove("open");
 
-function statusText(st) {
-  return { normal: "正常", warning: "预警", sprint: "🚀 冲刺", exhausted: "已耗尽", account_exhausted: "账号耗尽", stale: "待同步" }[st] || "同步中";
+function statusText(st, acct) {
+  if (st === "stale" && acct && !(acct.last_poll_ts > 0) && !acct.last_error) return "待同步";
+  return { normal: "正常", warning: "预警", sprint: "🚀 冲刺", exhausted: "已耗尽", account_exhausted: "账号耗尽", stale: "数据过期" }[st] || "同步中";
 }
 function statusColor(st) {
   return { normal: "var(--green)", warning: "var(--amber)", sprint: "var(--purple)", exhausted: "var(--red)", account_exhausted: "var(--red)" }[st] || "var(--muted)";
@@ -695,19 +676,11 @@ function fmtTime(ts) {
 function getActive() {
   return state ? (state.active_account || (state.accounts || [])[0] || null) : null;
 }
-function getGroup(acct) {
-  if (!acct || !acct.groups || !acct.groups.length) return null;
-  if (selectedGroup) {
-    const f = acct.groups.find((g) => g.group_name === selectedGroup);
-    if (f) return f;
-  }
-  return acct.primary || acct.groups[0];
-}
 
 function render() {
   if (!state) return;
   const acct = getActive();
-  const grp = getGroup(acct);
+  const grp = acct?.primary;
   const gate = state.proxy_gate || {};
 
   const theme = (state.ui && state.ui.theme) || "light";
@@ -741,15 +714,18 @@ function render() {
   if (state.switch_hint) {
     b.push(`<div class="banner banner-warn"><span>🔄 ${esc(state.switch_hint)}</span></div>`);
   }
-  if (acct && acct.last_error) {
-    const hasCache = !!grp;
+  if (grp?.status === "stale" && ((acct && acct.last_poll_ts > 0) || (acct && acct.last_error))) {
+    const detail = acct.last_error ? `（${esc(acct.last_error)}）` : "";
+    b.push(`<div class="banner banner-warn"><span>⚠️ <strong>官方周额度数据已过期或暂不可用</strong>${detail}，已暂停冲刺与自动中断，等待重新同步。</span><button class="btn btn-sm" onclick="doRefresh()">重试</button></div>`);
+  } else if (acct && acct.last_error) {
+    const hasCache = grp?.weekly_remaining_pct != null;
     if (hasCache && acct.consecutive_errors < 2) {
       b.push(`<div class="banner banner-warn"><span>⏳ 上次同步波动（${esc(acct.last_error)}），当前展示最近一次有效额度，后台将自动重试。</span><button class="btn btn-sm" onclick="doRefresh()">重试</button></div>`);
     } else {
       b.push(`<div class="banner banner-err"><span>⚠️ 额度查询失败：${esc(acct.last_error)}</span><button class="btn btn-sm" onclick="doRefresh()">重试</button></div>`);
     }
   }
-  if (grp && grp.is_sprint) {
+  if (grp?.status === "sprint") {
     b.push(`<div class="banner banner-sprint"><span>🚀 <strong>最后冲刺期已开启</strong> — 个人周配额限制已自动解除，当前账号周剩余 <strong class="num">${grp.weekly_remaining_pct.toFixed(1)}%</strong>（距周刷新 ${esc(grp.weekly_reset_countdown)}）</span></div>`);
   }
   $("banners").innerHTML = b.join("");
@@ -760,7 +736,7 @@ function render() {
     const p = a.primary;
     const pct = p ? `${p.local_available_pct.toFixed(1)}%` : "--%";
     const st = p ? p.status : "neutral";
-    const sub = p
+    const sub = p?.weekly_remaining_pct != null
       ? `${a.member_count}人 · 周剩 ${p.weekly_remaining_pct.toFixed(1)}%${(!a.is_active && a.provider_type === "agy_default") ? " · 已缓存" : ""}`
       : `${a.member_count}人 · 待同步`;
     const delBtn = accts.length > 1
@@ -774,7 +750,7 @@ function render() {
             <span class="acct-name" title="${esc(a.name)}">${esc(a.name)}</span>
           </div>
           <div class="row" style="gap:4px">
-            <span class="badge b-${st}">${statusText(st)}</span>
+            <span class="badge b-${st}">${statusText(st, a)}</span>
             ${delBtn}
           </div>
         </div>
@@ -795,7 +771,7 @@ function render() {
   if (acct && grp) {
     const badge = $("heroBadge");
     badge.className = `badge b-${grp.status}`;
-    badge.textContent = statusText(grp.status);
+    badge.textContent = statusText(grp.status, acct);
     $("heroFormula").textContent = `${grp.group_name} · ${acct.member_count}人平分（留 ${acct.reserve_buffer_pct}% 余量）→ 每人周配额 ${grp.personal_cap_pct.toFixed(2)}%`;
 
     const circ = 2 * Math.PI * 74;
@@ -810,11 +786,10 @@ function render() {
       : `折合账号 ${grp.effective_avail_account_pct.toFixed(2)}% / ${grp.personal_cap_pct.toFixed(1)}%`;
 
     $("stMyUsed").textContent = `${grp.my_used_pct.toFixed(2)}%`;
-    const costNote = grp.local_requests > 0 ? ` · $${grp.local_cost_usd.toFixed(2)}` : "";
-    $("stMyCap").textContent = `周配额 ${grp.personal_cap_pct.toFixed(2)}%${costNote}`;
-    $("stWeekly").textContent = `${Math.round(grp.weekly_remaining_pct)}% (${grp.weekly_remaining_pct.toFixed(1)}%)`;
-    const othersNote = acct.member_count > 1 ? `他人/历史 ${grp.others_used_pct.toFixed(1)}% · ` : "";
-    $("stWeeklyReset").textContent = `${othersNote}刷新: ${grp.weekly_reset_countdown}`;
+    $("stMyCap").textContent = `周配额 ${grp.personal_cap_pct.toFixed(2)}% · ${grp.local_units.toFixed(1)} 单位 (${grp.local_requests} 次)`;
+    const weekly = grp.weekly_remaining_pct;
+    $("stWeekly").textContent = weekly == null ? "--%" : `${Math.round(weekly)}% (${weekly.toFixed(1)}%)`;
+    $("stWeeklyReset").textContent = `刷新: ${grp.weekly_reset_countdown}`;
 
     const h5 = grp.five_h_remaining_pct;
     $("st5h").textContent = h5 != null ? `${h5.toFixed(1)}%` : "--%";
@@ -822,24 +797,15 @@ function render() {
     $("bar5h").style.background = "var(--sky)";
     $("st5hReset").textContent = grp.five_h_reset_countdown ? `刷新: ${grp.five_h_reset_countdown}` : "未触发";
 
-    $("groupsRow").innerHTML = (acct.groups || []).map((g) => `
-      <div class="grp-pill ${g.group_name === grp.group_name ? "sel" : ""}" onclick="pickGroup('${esc(g.group_name)}')">
-        <span style="font-weight:700">${esc(g.group_name)}</span>
-        <span class="num" style="color:${statusColor(g.status)};font-weight:700">${g.local_available_pct.toFixed(1)}%</span>
-      </div>`).join("");
-
-    const reqNote = grp.local_requests > 0 ? `本机已记录 ${grp.local_requests} 次调用 · ` : "";
-    if (grp.started_mid_cycle && acct.member_count > 1 && grp.my_used_pct < 0.05 && grp.others_used_pct >= 0.5) {
-      $("attrHint").textContent = `自本次启用起独立计本机 · 此前 ${grp.others_used_pct.toFixed(1)}% 已归他人/历史（本人用过可点校准）`;
-    } else {
-      const pendingNote = grp.my_pending_pct >= 0.05 ? ` · 含待结算 ~${grp.my_pending_pct.toFixed(1)}%` : "";
-      $("attrHint").textContent = `${reqNote}本机日志精准计本人 · 官方实时同步全组余量${pendingNote}`;
-    }
+    $("attrHint").textContent = grp.started_mid_cycle && grp.my_used_pct < 0.05
+      ? "本周期从启用后开始统计 · 此前本人用量可手动校准"
+      : acct.member_count === 1
+        ? "独享模式：本人已用参考官方周额度 · 本机日志单独统计"
+        : "本机 Gemini 日志独立计本人 · 官方余量原样同步，互不干扰";
   } else {
     $("heroBadge").className = "badge b-neutral";
     $("heroBadge").textContent = "待同步";
     $("gVal").textContent = "--%";
-    $("groupsRow").innerHTML = "";
   }
 
   // Right config panel
@@ -925,14 +891,12 @@ function patchDebounced(patch) {
 }
 
 window.activateAcct = async (id) => {
-  selectedGroup = null;
   try {
     state = await api(`/api/accounts/${id}/activate`, { method: "POST", body: "{}" });
     render();
   } catch (e) { toast(e.message, true); }
 };
 
-window.pickGroup = (g) => { selectedGroup = g; render(); };
 
 window.delAcct = async (id, name) => {
   if (!confirm(`删除账号卡片「${name}」？（不影响 Antigravity 账号本身）`)) return;
@@ -981,24 +945,8 @@ $("btnSettings").onclick = () => {
   if (!state) return;
   const l = state.launcher || {}, p = state.proxy || {}, u = state.ui || {}, cc = state.ccswitch || {};
   const acct = getActive();
-  const grp = getGroup(acct);
-  const cMode = (acct && acct.capacity_mode) || "auto";
-  const cVal = (grp && grp.effective_capacity_usd) || (acct && acct.weekly_capacity_usd) || 480;
-  $("setWeeklyCapUsd").value = cVal;
-  $("setWeeklyCapUsd").dataset.mode = cMode;
-  document.querySelectorAll("#capPresetRow .seg").forEach((el) => {
-    el.classList.toggle("active", el.dataset.mode === cMode && (cMode === "auto" || Number(el.dataset.val) === Number(cVal)));
-  });
-  $("capEffHint").textContent = cMode === "auto"
-    ? `当前自动生效 $${cVal}（随官方真实降幅自动防高估校正）`
-    : `当前手动锁定 $${cVal}（同套餐成员填一致即可）`;
-  if (grp && grp.suggested_capacity_usd) {
-    $("capSuggestWrap").style.display = "inline";
-    $("btnApplySuggestedCap").textContent = `采用实测 ~$${grp.suggested_capacity_usd}`;
-    $("btnApplySuggestedCap").dataset.val = grp.suggested_capacity_usd;
-  } else {
-    $("capSuggestWrap").style.display = "none";
-  }
+  $("weeklyBudgetSettings").open = false;
+  $("setWeeklyBudgetUnits").value = acct?.weekly_budget_units ?? DEFAULT_WEEKLY_BUDGET;
   $("togAutoLaunch").classList.toggle("on", l.auto_launch_antigravity !== false);
   $("togUseGate").classList.toggle("on", l.use_proxy_gate !== false);
   $("togStartMin").classList.toggle("on", !!u.start_minimized);
@@ -1023,37 +971,24 @@ $("btnSettings").onclick = () => {
 $("setProxyMode").onchange = (e) => { $("customProxyWrap").style.display = e.target.value === "custom" ? "block" : "none"; };
 ["togAutoLaunch", "togUseGate", "togStartMin", "togSound"].forEach((id) => { $(id).onclick = () => $(id).classList.toggle("on"); });
 
-document.querySelectorAll("#capPresetRow .seg").forEach((b) => {
-  b.onclick = () => {
-    document.querySelectorAll("#capPresetRow .seg").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    $("setWeeklyCapUsd").value = b.dataset.val;
-    $("setWeeklyCapUsd").dataset.mode = b.dataset.mode;
-  };
-});
-$("setWeeklyCapUsd").oninput = () => {
-  $("setWeeklyCapUsd").dataset.mode = "manual";
-  document.querySelectorAll("#capPresetRow .seg").forEach((x) => x.classList.remove("active"));
-};
-
-$("btnApplySuggestedCap").onclick = () => {
-  const v = Number($("btnApplySuggestedCap").dataset.val);
-  if (v >= 10) {
-    $("setWeeklyCapUsd").value = v;
-    $("setWeeklyCapUsd").dataset.mode = "auto";
-  }
-};
+$("btnDefaultBudget").onclick = () => { $("setWeeklyBudgetUnits").value = DEFAULT_WEEKLY_BUDGET; };
 
 $("btnSaveSettings").onclick = async () => {
   try {
     const acct = getActive();
-    const capUsd = Math.max(10, Math.min(5000, Number($("setWeeklyCapUsd").value) || 480));
-    const capMode = $("setWeeklyCapUsd").dataset.mode === "manual" ? "manual" : "auto";
     if (acct) {
-      await api(`/api/accounts/${acct.id}`, {
-        method: "PUT",
-        body: JSON.stringify({ weekly_capacity_usd: capUsd, capacity_mode: capMode }),
-      });
+      const input = $("setWeeklyBudgetUnits");
+      if (!input.checkValidity() && input.valueAsNumber !== acct.weekly_budget_units) {
+        $("weeklyBudgetSettings").open = true;
+        input.reportValidity();
+        return;
+      }
+      if (input.valueAsNumber !== acct.weekly_budget_units) {
+        await api(`/api/accounts/${acct.id}`, {
+          method: "PUT",
+          body: JSON.stringify({ weekly_budget_units: input.valueAsNumber }),
+        });
+      }
     }
     state = await api("/api/settings", {
       method: "PUT",
@@ -1144,18 +1079,18 @@ $("btnTestAlert").onclick = async () => {
 
 // Calibrate modal
 $("btnOpenCal").onclick = () => {
-  const grp = getGroup(getActive());
+  const grp = getActive()?.primary;
   $("calVal").value = grp ? grp.my_used_pct.toFixed(2) : "0";
   openModal("calModal");
 };
 $("btnApplyCal").onclick = async () => {
   const acct = getActive();
-  const grp = getGroup(acct);
+  const grp = acct?.primary;
   if (!acct || !grp) return;
   try {
     state = await api(`/api/accounts/${acct.id}/calibrate`, {
       method: "POST",
-      body: JSON.stringify({ group_name: grp.group_name, my_used_pct: Number($("calVal").value) || 0 }),
+      body: JSON.stringify({ my_used_pct: Number($("calVal").value) || 0 }),
     });
     render();
     closeModal("calModal");

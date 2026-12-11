@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from core.config import APP_NAME, APP_VERSION, BUNDLE_DIR, DATA_DIR, IS_FROZEN, ROOT_DIR, ConfigStore, make_default_account
+from core.config import APP_NAME, APP_VERSION, BUNDLE_DIR, DATA_DIR, GEMINI_GROUP, IS_FROZEN, ROOT_DIR, ConfigStore, make_default_account
 from core.diagnostics import DiagnosticLogger
 from core.enforcer import ExternalEnforcer
 from core.engine import QuotaEngine, set_active_account
@@ -299,7 +299,10 @@ def pick_available_port(preferred_port: int) -> int:
 
 
 def _validate_account_limits(body: dict[str, Any]) -> None:
-    for key, minimum, maximum in (("member_count", 1, 6), ("reserve_buffer_pct", 0, 50), ("sprint_hours", 0, 168)):
+    for key, minimum, maximum in (
+        ("member_count", 1, 6), ("reserve_buffer_pct", 0, 50), ("sprint_hours", 0, 168),
+        ("weekly_budget_units", 10, 10000),
+    ):
         if key not in body:
             continue
         value = body[key]
@@ -382,13 +385,14 @@ class QuotaGuardApp:
             self.tray.update("idle", "Antigravity 额度管家 | 等待同步...")
             return
         status = primary.get("status", "normal")
-        local_pct = primary.get("local_available_pct", 0.0)
-        weekly_pct = primary.get("weekly_remaining_pct", 0.0)
+        local_pct = float(primary.get("local_available_pct") or 0.0)
+        weekly_pct = primary.get("weekly_remaining_pct")
+        weekly_txt = f"{float(weekly_pct):.1f}%" if weekly_pct is not None else "--%"
         gate_tag = " [已断流]" if self.proxy_gate.is_blocked() else ""
         tag = "🚀冲刺" if primary.get("is_sprint") else "本人可用"
         self.tray.update(
             status,
-            f"Antigravity 额度管家 | {tag}: {local_pct:.1f}% | 周剩: {weekly_pct:.1f}%{gate_tag}",
+            f"Antigravity 额度管家 | {tag}: {local_pct:.1f}% | 周剩: {weekly_txt}{gate_tag}",
         )
 
     def get_enriched_state(self) -> dict[str, Any]:
@@ -560,7 +564,7 @@ class QuotaGuardApp:
                             provider_type=str(body.get("provider_type") or "agy_default"),
                             color=str(body.get("color") or "#0ea5e9"),
                         )
-                        for key in ("member_count", "reserve_buffer_pct", "sprint_hours", "enforcement_mode"):
+                        for key in ("member_count", "reserve_buffer_pct", "sprint_hours", "enforcement_mode", "weekly_budget_units"):
                             if key in body:
                                 new_acct[key] = body[key]
                         if new_acct["enforcement_mode"] not in ("remind", "interrupt"):
@@ -589,12 +593,11 @@ class QuotaGuardApp:
                             self._send_json(app.get_enriched_state())
                             return
                         if action == "calibrate":
-                            gname = str(body.get("group_name") or "Gemini Models")
-                            app.engine.calibrate_usage(aid, gname, float(body.get("my_used_pct", 0.0)))
+                            app.engine.calibrate_usage(aid, GEMINI_GROUP, float(body.get("my_used_pct", 0.0)))
                             self._send_json(app.get_enriched_state())
                             return
                         if action == "reset-ledger":
-                            app.engine.reset_local_ledger(aid, body.get("group_name"))
+                            app.engine.reset_local_ledger(aid, GEMINI_GROUP)
                             self._send_json(app.get_enriched_state())
                             return
 
@@ -671,8 +674,7 @@ class QuotaGuardApp:
                         editable = {
                             "name", "color", "enabled", "provider_type",
                             "member_count", "reserve_buffer_pct", "sprint_hours",
-                            "warn_threshold_pct", "capacity_mode", "weekly_capacity_usd",
-                            "primary_group", "enforcement_mode",
+                            "warn_threshold_pct", "weekly_budget_units", "enforcement_mode",
                         }
                         def _upd_acct(cfg: dict[str, Any]) -> None:
                             for a in cfg.get("accounts") or []:
@@ -681,15 +683,7 @@ class QuotaGuardApp:
                                         if k in editable:
                                             if k == "enforcement_mode" and v not in ("remind", "interrupt"):
                                                 v = "interrupt"
-                                            if k == "capacity_mode" and v not in ("auto", "manual"):
-                                                v = "auto"
                                             a[k] = v
-                                    # When user explicitly edits weekly_capacity_usd, align auto_capacity_usd too
-                                    if "weekly_capacity_usd" in body:
-                                        new_cap = max(10.0, float(body["weekly_capacity_usd"]))
-                                        for led in (a.get("ledgers") or {}).values():
-                                            if isinstance(led, dict):
-                                                led["auto_capacity_usd"] = round(new_cap, 1)
                                     if isinstance(body.get("provider_config"), dict):
                                         a.setdefault("provider_config", {}).update(body["provider_config"])
                                     break

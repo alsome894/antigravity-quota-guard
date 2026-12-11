@@ -272,8 +272,31 @@ class DiagnosticLogger:
     ) -> None:
         self.log("ERROR", component, message, exc=exc, **fields)
 
-    def record_usage(self, event_type: str, **fields: Any) -> None:
+    def record_usage(
+        self, event_type: str, *, quota_metrics: dict[str, Any] | None = None, **fields: Any,
+    ) -> None:
         """Append one compact structured usage/calibration/switch record to usage_history.jsonl."""
+        if quota_metrics is not None:
+            for key in (
+                "local_units", "local_uncached_units", "local_cache_units", "local_requests",
+                "weekly_budget_units", "checkpoint_requests", "checkpoint_units", "step_collisions", "ignored_requests",
+                "my_used_pct", "status", "is_sprint", "quota_data_reliable",
+            ):
+                fields[key] = quota_metrics.get(key)
+            fields.update(
+                local_avail_pct=quota_metrics.get("local_available_pct"),
+                weekly_rem_pct=quota_metrics.get("weekly_remaining_pct"),
+                five_h_rem_pct=quota_metrics.get("five_h_remaining_pct"),
+            )
+            for digits, keys in (
+                (4, ("local_units", "local_uncached_units", "local_cache_units", "checkpoint_units")),
+                (3, ("my_used_pct", "weekly_rem_pct", "five_h_rem_pct")),
+                (2, ("local_avail_pct",)),
+            ):
+                for key in keys:
+                    value = fields[key]
+                    if isinstance(value, (int, float)):
+                        fields[key] = round(value, digits)
         now_ts = round(time.time(), 3)
         rec: dict[str, Any] = {
             "ts": now_ts,
@@ -374,6 +397,9 @@ class DiagnosticLogger:
         pri = active.get("primary") or {}
         gate = safe_state.get("proxy_gate") or {}
 
+        def fmt_pct(value: Any, digits: int = 1) -> str:
+            return f"{value:.{digits}f}%" if isinstance(value, (int, float)) else "-"
+
         lines = [
             f"### {APP_NAME} 诊断摘要（已自动脱敏）",
             "",
@@ -383,13 +409,15 @@ class DiagnosticLogger:
             f"- **账号数 / 成员配置**：`{len(safe_state.get('accounts') or [])}` 个卡片，"
             f"`N={active.get('member_count', '-')}` 人，余量 `{active.get('reserve_buffer_pct', '-')}%`，"
             f"冲刺 `{active.get('sprint_hours', '-')}h`，动作 `{active.get('enforcement_mode', '-')}`",
-            f"- **容量校准模式**：`{pri.get('capacity_mode', '-')}`，"
-            f"当前生效基准 `${pri.get('effective_capacity_usd', '-')}`，"
-            f"参考建议 `${pri.get('suggested_capacity_usd') or '--'}`",
-            f"- **当前主模型组**：`{pri.get('group_name', '-')}` | 状态 `{pri.get('status', '-')}`",
-            f"  - 官方周剩：`{pri.get('weekly_remaining_pct', '-')}%` | 官方 5h 剩：`{pri.get('five_h_remaining_pct', '-')}%`",
-            f"  - 本人已用：`{pri.get('my_used_pct', '-')}%`（`${pri.get('local_cost_usd', 0)}` / `{pri.get('local_requests', 0)}` 次）"
-            f" | 他人/历史：`{pri.get('others_used_pct', '-')}%` | 本人可用：`{pri.get('local_available_pct', '-')}%`",
+            f"- **Gemini 固定周基准**：`{pri.get('weekly_budget_units', '-')} 单位`",
+            f"- **状态**：`{pri.get('status', '-')}` | 冲刺 `{pri.get('is_sprint', False)}`"
+            f" | 官方数据可靠 `{pri.get('quota_data_reliable', False)}`",
+            f"  - 官方周剩：`{fmt_pct(pri.get('weekly_remaining_pct'))}` | 官方 5h 剩：`{fmt_pct(pri.get('five_h_remaining_pct'))}`（不限制）",
+            f"  - 本人已用：`{fmt_pct(pri.get('my_used_pct'), 2)}` | 本人可用：`{fmt_pct(pri.get('local_available_pct'))}`",
+            f"  - 本机统计：`{pri.get('local_units', 0):.4f}` 单位（非缓存 `{pri.get('local_uncached_units', 0):.4f}`"
+            f" / 缓存 `{pri.get('local_cache_units', 0):.4f}`；`{pri.get('local_requests', 0)}` 次）",
+            f"  - 检查点：`{pri.get('checkpoint_requests', 0)}` 次，`{pri.get('checkpoint_units', 0):.4f}` 单位"
+            f" | 步骤冲突：`{pri.get('step_collisions', 0)}` | 已忽略：`{pri.get('ignored_requests', 0)}`",
             f"- **代理闸门**：监听={gate.get('running', False)}，断流={gate.get('blocked', False)}，已拦截 AI 请求=`{gate.get('blocked_count', 0)}`",
             f"- **本地日志占用**：`{stats['total_kb']} KB`（使用记录 `{stats['usage_events']}` 条）",
         ]
@@ -404,7 +432,7 @@ class DiagnosticLogger:
         for ln in raw_usage.splitlines()[-40:]:
             try:
                 rec = json.loads(ln)
-                if rec.get("event") in ("poll", "poll_error", "calibrate", "switch", "enforce"):
+                if rec.get("event") in ("poll", "poll_error", "manual_cal", "reset_ledger", "rollover", "switch", "enforce"):
                     recent_polls.append(rec)
             except Exception:
                 continue
@@ -414,9 +442,16 @@ class DiagnosticLogger:
                 ev = r.get("event", "")
                 iso = r.get("iso", "")
                 if ev == "poll":
+                    units = r.get("local_units")
+                    if units is None:
+                        units = r.get("local_cost_usd") or 0
                     lines.append(
-                        f"{iso} [poll] weekly={r.get('weekly_rem_pct')}% 5h={r.get('five_h_rem_pct')}% "
-                        f"my={r.get('my_used_pct')}% (${r.get('local_cost_usd')}) cap=${r.get('effective_cap_usd')} status={r.get('status')}"
+                        f"{iso} [poll] weekly={fmt_pct(r.get('weekly_rem_pct'))} 5h={fmt_pct(r.get('five_h_rem_pct'))} "
+                        f"my={fmt_pct(r.get('my_used_pct'), 2)} avail={fmt_pct(r.get('local_avail_pct'))} "
+                        f"units={units:.4f} budget={r.get('weekly_budget_units', '-')} "
+                        f"checkpoint={r.get('checkpoint_requests', 0)} collisions={r.get('step_collisions', 0)} "
+                        f"ignored={r.get('ignored_requests', 0)} status={r.get('status')} "
+                        f"sprint={r.get('is_sprint')} reliable={r.get('quota_data_reliable')}"
                     )
                 elif ev == "poll_error":
                     lines.append(f"{iso} [poll_error] err={r.get('error', '')}")

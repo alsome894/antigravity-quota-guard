@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import sys
 import threading
@@ -13,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "Antigravity 额度管家"
-APP_VERSION = "2.3.0"
+APP_VERSION = "3.0.0"
+DEFAULT_GEMINI_WEEKLY_BUDGET = 600.0
+GEMINI_GROUP = "Gemini Models"
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent.parent
@@ -61,9 +64,8 @@ def make_default_account(
         "reserve_buffer_pct": 5.0,       # Buffer held outside equal split (e.g. 5%)
         "sprint_hours": 48.0,            # Hours before weekly reset to lift personal cap (default 48h / 2 days)
         "warn_threshold_pct": 20.0,
-        "capacity_mode": "auto",         # auto (physical lower-bound self-calibrating) | manual
-        "weekly_capacity_usd": 480.0,    # Reference 100% weekly quota capacity ($480 Ultra / $180 Pro)
-        "primary_group": "Gemini Models",
+        "weekly_budget_units": DEFAULT_GEMINI_WEEKLY_BUDGET,
+        "primary_group": GEMINI_GROUP,
         # Exhaustion action: only "remind" (alert) or "interrupt" (targeted AI upstream cutoff)
         "enforcement_mode": "interrupt", # interrupt (default) | remind
         # Persisted per-group local ledger + multi-account cycle cache (preserves old account records on switch)
@@ -78,7 +80,7 @@ def make_default_account(
 
 def default_config() -> dict[str, Any]:
     return {
-        "schema_version": 7,
+        "schema_version": 8,
         "ui": {
             "theme": "light",            # Default Light theme; VS Code Dark+ inverted dark mode
             "port": 18765,
@@ -132,6 +134,51 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def filter_gemini_snapshot(snapshot: dict[str, Any]) -> None:
+    snapshot["groups"] = [
+        group for group in snapshot.get("groups") or []
+        if isinstance(group, dict) and group.get("name") == GEMINI_GROUP
+    ]
+
+
+def _migrate_gemini_record(record: dict[str, Any]) -> None:
+    ledgers = record.get("ledgers")
+    ledger = ledgers.get(GEMINI_GROUP) if isinstance(ledgers, dict) else None
+    record["ledgers"] = {GEMINI_GROUP: ledger} if isinstance(ledger, dict) else {}
+    if isinstance(ledger, dict):
+        if "manual_anchor_usd" in ledger:
+            ledger.setdefault("manual_anchor_units", ledger["manual_anchor_usd"])
+        for key in (
+            "others_confirmed_pct", "auto_capacity_usd", "suggested_capacity_usd",
+            "cal_anchor_official_rem", "cal_anchor_local_usd", "cal_anchor_ts",
+            "cal_anchor_synced", "recent_official_rems", "pricing_version", "manual_anchor_usd",
+        ):
+            ledger.pop(key, None)
+    snapshot = record.get("last_snapshot")
+    if isinstance(snapshot, dict):
+        filter_gemini_snapshot(snapshot)
+
+
+def _migrate_account_v8(account: dict[str, Any]) -> None:
+    mode = account.pop("capacity_mode", None)
+    capacity = account.pop("weekly_capacity_usd", None)
+    try:
+        capacity = float(capacity)
+    except (TypeError, ValueError, OverflowError):
+        capacity = 0.0
+    account["weekly_budget_units"] = (
+        capacity if mode == "manual" and math.isfinite(capacity) and capacity >= 10.0
+        and capacity not in (180.0, 450.0, 480.0) else DEFAULT_GEMINI_WEEKLY_BUDGET
+    )
+    account["primary_group"] = GEMINI_GROUP
+    _migrate_gemini_record(account)
+    cache = account.get("cycle_cache")
+    if isinstance(cache, dict):
+        for entry in cache.values():
+            if isinstance(entry, dict):
+                _migrate_gemini_record(entry)
+
+
 class ConfigStore:
     """Thread-safe atomic JSON configuration & runtime lock store."""
 
@@ -155,8 +202,8 @@ class ConfigStore:
                 return defaults
             prev_schema = int(raw.get("schema_version", 1))
             cfg = _deep_merge(defaults, raw)
-            if prev_schema < 7:
-                cfg["schema_version"] = 7
+            if prev_schema < 8:
+                cfg["schema_version"] = 8
             if prev_schema < 3:
                 cfg["ui"]["theme"] = "light"
                 cfg["launcher"]["auto_launch_antigravity"] = True
@@ -169,36 +216,11 @@ class ConfigStore:
                         item = _deep_merge(tmpl, acct)
                         if item.get("enforcement_mode") not in ("remind", "interrupt"):
                             item["enforcement_mode"] = "interrupt"
-                        if item.get("capacity_mode") not in ("auto", "manual"):
-                            item["capacity_mode"] = "auto"
-                        if prev_schema < 4:
-                            item["ledgers"] = {}
-                        elif isinstance(acct.get("ledgers"), dict):
-                            item["ledgers"] = copy.deepcopy(acct["ledgers"])
-                        if prev_schema < 6:
-                            if item.get("capacity_mode") == "auto" and float(item.get("weekly_capacity_usd", 480.0)) in (180.0, 450.0):
-                                item["weekly_capacity_usd"] = 480.0
-                            # Force clean calibration re-anchor on first fresh poll after pricing calibration
-                            for led in (item.get("ledgers") or {}).values():
-                                if isinstance(led, dict):
-                                    led["cal_anchor_synced"] = False
-                                    led["auto_capacity_usd"] = float(item["weekly_capacity_usd"])
-                        if isinstance(acct.get("cycle_cache"), dict):
-                            item["cycle_cache"] = copy.deepcopy(acct["cycle_cache"])
-                        if prev_schema < 7:
-                            maps = [item.get("ledgers"), *(
-                                entry.get("ledgers") for entry in (item.get("cycle_cache") or {}).values()
-                                if isinstance(entry, dict)
-                            )]
-                            for ledger_map in maps:
-                                if isinstance(ledger_map, dict):
-                                    for ledger in ledger_map.values():
-                                        if isinstance(ledger, dict):
-                                            ledger["cal_anchor_synced"] = False
-                        item["last_snapshot"] = copy.deepcopy(acct.get("last_snapshot"))
+                        if prev_schema < 8:
+                            _migrate_account_v8(item)
                         normalized.append(item)
                 cfg["accounts"] = normalized
-            if prev_schema < 7:
+            if prev_schema < 8:
                 self._write_json_atomic(self.config_path, cfg)
             return cfg
         except Exception:

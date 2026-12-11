@@ -65,7 +65,7 @@ class ExternalEnforcer:
         is_sprint = bool(primary.get("is_sprint", False))
 
         should_block = (
-            bool(primary.get("quota_data_reliable", True))
+            bool(primary.get("quota_data_reliable", False))
             and acct.get("enabled", True)
             and mode == "interrupt"
             and (status == "account_exhausted" or (status == "exhausted" and not is_sprint))
@@ -123,15 +123,16 @@ class ExternalEnforcer:
             self._last_alert_ts[key] = now
 
         acct_name = acct.get("name", "Antigravity")
-        local_pct = primary.get("local_available_pct", 0.0)
-        weekly_pct = primary.get("weekly_remaining_pct", 0.0)
+        local_pct = float(primary.get("local_available_pct") or 0.0)
+        weekly_raw = primary.get("weekly_remaining_pct")
+        weekly_txt = f"{float(weekly_raw):.1f}%" if weekly_raw is not None else "--%"
 
         if status == "sprint":
             if self.diagnostics is not None:
-                self.diagnostics.info("enforcer", "Sprint window alert", account_id=aid, group=gname, weekly_rem_pct=weekly_pct)
+                self.diagnostics.info("enforcer", "Sprint window alert", account_id=aid, group=gname, weekly_rem_pct=weekly_raw)
             self._emit_balloon(
                 f"🚀 冲刺期已开启 · {acct_name}",
-                f"{gname} 已进入周刷新前冲刺窗口，个人上限已解除，上游发包畅通（账号剩 {weekly_pct:.1f}%）。",
+                f"{gname} 已进入周刷新前冲刺窗口，个人上限已解除，上游发包畅通（账号剩 {weekly_txt}）。",
                 "info",
             )
             return
@@ -139,7 +140,7 @@ class ExternalEnforcer:
         if status == "warning":
             self._emit_balloon(
                 f"⚠️ 额度预警 · {acct_name}",
-                f"{gname} 本人周配额仅剩 {local_pct:.1f}%（账号周剩 {weekly_pct:.1f}%）。",
+                f"{gname} 本人周配额仅剩 {local_pct:.1f}%（账号周剩 {weekly_txt}）。",
                 "warning",
             )
             if self._sound_enabled():
@@ -156,7 +157,7 @@ class ExternalEnforcer:
                     status=status,
                     mode=mode,
                     local_avail_pct=local_pct,
-                    weekly_rem_pct=weekly_pct,
+                    weekly_rem_pct=weekly_raw,
                 )
             if mode == "interrupt":
                 title = f"🛡️ 已断流中断 · {acct_name}"
@@ -167,7 +168,7 @@ class ExternalEnforcer:
             else:
                 title = f"⛔ 周额度已耗尽 · {acct_name}"
                 msg = (
-                    f"{gname} 本周个人平分额度已用完（账号总剩 {weekly_pct:.1f}%），请暂停使用或等待冲刺期/周刷新。"
+                    f"{gname} 本周个人平分额度已用完（账号总剩 {weekly_txt}），请暂停使用或等待冲刺期/周刷新。"
                 )
             self._emit_balloon(title, msg, "error")
             if self._sound_enabled():

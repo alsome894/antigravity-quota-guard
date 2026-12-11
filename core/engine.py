@@ -1,28 +1,8 @@
-"""v2.1 Hybrid Anchored Auto-Calibrating Dual-Source Quota Engine.
-
-Core principles:
-  1) Official `agy usage --json` -> displayed verbatim (100% synced with Antigravity official UI),
-     provides exact weekly reset_time / sprint window and serves as physical conservation anchor.
-  2) Local `transcript_full.jsonl` -> exact per-machine token cost (zero phantom drift when idle,
-     zero missed offline turns, 100% physical isolation from other family members).
-  3) Physical Conservation Auto-Calibration:
-     Because my_real_drop <= total_official_drop (even with 6 concurrent family members!),
-     C_true >= delta_local_usd / (total_official_drop / 100). Whenever current capacity_usd
-     violates this proven lower bound, `auto` mode raises it automatically using 3-sample
-     median-smoothed official readings (immune to Google's ±0.6% dual-shard bounce).
-  4) Multi-Account Persistent Cache & Seamless Resume:
-     Switching accounts (via UI card, CC Switch, or directly inside Antigravity) freezes
-     the old account's open window & caches its complete ledger keyed by cycle_reset_time,
-     and seamlessly resumes it next time you log back into that account!
-  5) Lightweight Resource Footprint:
-     Zero 4s OS process scans; 5s local `os.stat` incremental scan (<0.2ms CPU) + calm
-     60s/120s official CLI sync.
-"""
+"""Track personal Gemini usage and official account quota independently."""
 
 from __future__ import annotations
 
 import copy
-import statistics
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import ConfigStore
+from .config import DEFAULT_GEMINI_WEEKLY_BUDGET, GEMINI_GROUP, ConfigStore, filter_gemini_snapshot
 from .quota_provider import (
     QuotaSnapshot,
     fetch_agy_usage,
@@ -42,9 +22,7 @@ from .transcript_ledger import TranscriptLedger
 
 WEEK_SECONDS = 7 * 86400.0
 CACHE_RETENTION_SECONDS = 14 * 86400.0
-SETTLEMENT_LAG_SEC = 2700.0
-PRICING_VERSION = 2
-SHARD_TOLERANCE_PCT = 1.2  # Absorbs Google's ~±0.6% dual-shard bounce under 3-sample median smoothing
+CYCLE_START_GRACE_SEC = 60.0
 
 
 def parse_iso_utc(ts_str: str) -> float | None:
@@ -99,7 +77,8 @@ def _clip_windows_to_cycle(
             continue
         s = float(item[0]) if item[0] is not None else cycle_start
         e = float(item[1]) if item[1] is not None else cycle_end
-        s = max(s, cycle_start)
+        if s <= cycle_start + CYCLE_START_GRACE_SEC:
+            s = cycle_start - CYCLE_START_GRACE_SEC
         if cycle_end is not None:
             e = min(e, cycle_end) if e is not None else cycle_end
         if e is None or e >= s:
@@ -108,23 +87,17 @@ def _clip_windows_to_cycle(
 
 
 def _close_open_windows(ledgers: dict[str, Any], close_ts: float) -> None:
-    """Freeze all open tracking_windows in a ledger map at `close_ts`."""
-    for led in ledgers.values():
-        if isinstance(led, dict) and isinstance(led.get("tracking_windows"), list):
-            tw = led["tracking_windows"]
-            if tw and tw[-1][1] is None:
-                tw[-1][1] = close_ts
+    windows = (ledgers.get(GEMINI_GROUP) or {}).get("tracking_windows") or []
+    if windows and windows[-1][1] is None:
+        windows[-1][1] = close_ts
 
 
 def _reopen_windows(ledgers: dict[str, Any], open_ts: float) -> None:
-    """Resume tracking on a restored/reactivated ledger map by opening a fresh window `[open_ts, None]`."""
-    for led in ledgers.values():
-        if isinstance(led, dict) and isinstance(led.get("tracking_windows"), list):
-            if parse_iso_utc(str(led.get("cycle_reset_time", ""))) is None:
-                continue
-            tw = led["tracking_windows"]
-            if not tw or tw[-1][1] is not None:
-                tw.append([open_ts, None])
+    ledger = ledgers.get(GEMINI_GROUP) or {}
+    if parse_iso_utc(str(ledger.get("cycle_reset_time") or "")) is not None:
+        windows = ledger.setdefault("tracking_windows", [])
+        if not windows or windows[-1][1] is not None:
+            windows.append([open_ts, None])
 
 
 def set_active_account(cfg: dict[str, Any], new_account_id: str, now_ts: float) -> None:
@@ -142,18 +115,28 @@ def set_active_account(cfg: dict[str, Any], new_account_id: str, now_ts: float) 
     cfg["active_account_id"] = new_account_id
 
 
-def _extract_primary_reset_key(acct: dict[str, Any], snap_dict: dict[str, Any]) -> str:
-    """Extract canonical weekly reset_time string of primary model group as account cycle fingerprint."""
-    pref = acct.get("primary_group", "Gemini Models")
-    groups = snap_dict.get("groups") or []
-    grp = next((g for g in groups if g.get("name") == pref), groups[0] if groups else None)
-    if not grp:
-        return ""
-    wb = next((b for b in (grp.get("buckets") or []) if b.get("window") == "weekly"), None)
-    if not wb:
-        return ""
-    rt = str(wb.get("reset_time") or "")
-    return rt if parse_iso_utc(rt) is not None else ""
+def _gemini_snapshot_group(snapshot: dict[str, Any]) -> dict[str, Any]:
+    return next((group for group in snapshot.get("groups") or []
+                 if group.get("name") == GEMINI_GROUP), {})
+
+
+def _bucket(group: dict[str, Any], window: str) -> dict[str, Any] | None:
+    return next((bucket for bucket in group.get("buckets") or [] if bucket.get("window") == window), None)
+
+
+def _quota_data_reliable(
+    account: dict[str, Any], weekly: dict[str, Any] | None, reset_ts: float | None,
+    fetched_ts: float, now_ts: float,
+) -> bool:
+    if weekly is None or (reset_ts is not None and now_ts - reset_ts > 300):
+        return False
+    if fetched_ts > 0:
+        age = now_ts - fetched_ts
+        if int(account.get("consecutive_errors", 0)) >= 3 and age > 240:
+            return False
+        if account.get("last_error") and age > 360:
+            return False
+    return True
 
 
 def _prune_cycle_cache(cache: dict[str, Any], now_ts: float) -> None:
@@ -163,7 +146,7 @@ def _prune_cycle_cache(cache: dict[str, Any], now_ts: float) -> None:
             cache.pop(k, None)
 
 
-def evaluate_group_dual_source(
+def evaluate_gemini_quota(
     *,
     account: dict[str, Any],
     group_dict: dict[str, Any],
@@ -172,345 +155,136 @@ def evaluate_group_dual_source(
     is_active_account: bool,
     now_ts: float,
     allow_mutate_windows: bool = True,
-    record_official_sample: bool = False,
+    snapshot_fetched_ts: float | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], bool]:
-    """Hybrid anchored dual-source computation for one model group.
-
-    - Official weekly & 5h percentages are reported directly (100% synced with official UI).
-    - Personal usage for shared accounts (2-6 members) comes from exact local `transcript_full.jsonl`
-      divided by effective weekly capacity ($), which automatically self-corrects upward via
-      the physical conservation lower bound `C_true >= delta_local_usd / (official_drop + tol)`.
-    - Solo accounts (1 member) read official `100% - weekly_remaining_pct` directly.
-    """
+    """Return an updated cycle ledger, dashboard metrics, and a rollover flag."""
     member_count = max(1, int(account.get("member_count", 5)))
-    reserve_buffer_pct = max(0.0, min(60.0, float(account.get("reserve_buffer_pct", 5.0))))
-    sprint_hours = max(0.0, float(account.get("sprint_hours", 48.0)))
+    personal_cap_pct = compute_personal_cap_pct(member_count, account.get("reserve_buffer_pct", 5.0))
+    weekly_budget_units = max(10.0, float(account.get("weekly_budget_units", DEFAULT_GEMINI_WEEKLY_BUDGET)))
+    sprint_window_sec = max(0.0, float(account.get("sprint_hours", 48.0))) * 3600.0
     warn_threshold_pct = max(0.0, min(100.0, float(account.get("warn_threshold_pct", 20.0))))
-    capacity_mode = str(account.get("capacity_mode", "auto"))
-    configured_cap_usd = max(10.0, float(account.get("weekly_capacity_usd", 480.0)))
 
-    group_name = str(group_dict.get("name", ""))
-    buckets = group_dict.get("buckets") or []
-    weekly_b = next((b for b in buckets if b.get("window") == "weekly"), None)
-    five_h_b = next((b for b in buckets if b.get("window") == "5h"), None)
+    weekly = _bucket(group_dict, "weekly") if group_dict.get("name") == GEMINI_GROUP else None
+    five_h = _bucket(group_dict, "5h") if group_dict.get("name") == GEMINI_GROUP else None
+    weekly_reset_time = str(weekly.get("reset_time") or "") if weekly else ""
+    weekly_reset_ts = parse_iso_utc(weekly_reset_time)
+    five_h_reset_ts = parse_iso_utc(str(five_h.get("reset_time") or "")) if five_h else None
+    if snapshot_fetched_ts is None:
+        snapshot_fetched_ts = float((account.get("last_snapshot") or {}).get("fetched_ts") or 0.0)
+    reliable = _quota_data_reliable(account, weekly, weekly_reset_ts, snapshot_fetched_ts, now_ts)
+    weekly_rem_pct = weekly["remaining_pct"] if weekly else None
+    five_h_rem_pct = five_h["remaining_pct"] if five_h else None
 
-    weekly_rem_pct = float(weekly_b["remaining_pct"]) if weekly_b else 100.0
-    weekly_reset_str = str(weekly_b.get("reset_time", "")) if weekly_b else ""
-    weekly_reset_ts = parse_iso_utc(weekly_reset_str)
-    quota_data_reliable = weekly_b is not None and not (
-        weekly_reset_ts is not None and now_ts - weekly_reset_ts > 300 and account.get("last_error")
-    )
-    record_official_sample = record_official_sample and quota_data_reliable
-
-    five_h_rem_pct = float(five_h_b["remaining_pct"]) if five_h_b else None
-    five_h_reset_str = str(five_h_b.get("reset_time", "")) if five_h_b else ""
-    five_h_reset_ts = parse_iso_utc(five_h_reset_str)
-
-    personal_cap_pct = compute_personal_cap_pct(member_count, reserve_buffer_pct)
-    cycle_start_ts = (weekly_reset_ts - WEEK_SECONDS) if weekly_reset_ts is not None else None
-    official_used_pct = max(0.0, 100.0 - weekly_rem_pct)
-
+    new_ledger = copy.deepcopy(ledger) if ledger else {}
+    prev_reset_ts = parse_iso_utc(str(new_ledger.get("cycle_reset_time") or ""))
     rolled_over = False
-    is_new_ledger = not isinstance(ledger, dict) or "tracking_windows" not in ledger
-
-    if is_new_ledger:
-        windows: list[list[float | None]] = []
-        started_mid_cycle = False
-        if cycle_start_ts is not None:
-            # Only backfill from cycle_start_ts on a brand-new untouched week (official_used < 0.5%).
-            # If the account ALREADY has usage on first install (e.g. other family members already
-            # used 5%, or this PC previously logged into a different account earlier in the week),
-            # start cleanly from now_ts so pre-install / other-account logs NEVER get misattributed
-            # as this user's usage on this shared account!
-            if official_used_pct < 0.5:
-                start_anchor = cycle_start_ts
-            else:
-                start_anchor = now_ts
-                started_mid_cycle = True
-            windows = [[start_anchor, None if is_active_account else now_ts]]
-
-        new_ledger: dict[str, Any] = {
-            "cycle_reset_time": weekly_reset_str,
-            "cycle_start_ts": cycle_start_ts,
-            "started_mid_cycle": started_mid_cycle,
-            "tracking_windows": windows,
-            "calibration_offset_pct": 0.0,
-            "cal_anchor_official_rem": round(weekly_rem_pct, 4),
-            "cal_anchor_local_usd": 0.0,
-            "cal_anchor_ts": now_ts,
-            "cal_anchor_synced": False,
-            "pricing_version": PRICING_VERSION,
-            "auto_capacity_usd": round(configured_cap_usd, 1),
-            "suggested_capacity_usd": None,
-            "recent_official_rems": [round(weekly_rem_pct, 4)] if record_official_sample else [],
-            "last_official_weekly_pct": round(weekly_rem_pct, 4),
-            "last_update_ts": now_ts,
-        }
-    else:
-        new_ledger = copy.deepcopy(ledger)
-        prev_reset_str = str(new_ledger.get("cycle_reset_time", ""))
-        prev_reset_ts = parse_iso_utc(prev_reset_str)
-        prev_official = float(new_ledger.get("last_official_weekly_pct", weekly_rem_pct))
-
-        if quota_data_reliable and prev_reset_ts is not None and weekly_reset_ts is not None:
-            if abs(weekly_reset_ts - prev_reset_ts) > 12 * 3600:
-                rolled_over = True
-            elif now_ts >= prev_reset_ts and (weekly_rem_pct - prev_official) >= 20.0:
-                rolled_over = True
-
-        if rolled_over:
-            forward_week = (
-                prev_reset_ts is not None
-                and weekly_reset_ts is not None
-                and (weekly_reset_ts - prev_reset_ts) > 5 * 86400
+    if reliable and weekly_reset_ts is not None:
+        cycle_start = weekly_reset_ts - WEEK_SECONDS
+        if prev_reset_ts is not None:
+            rolled_over = abs(weekly_reset_ts - prev_reset_ts) > 12 * 3600 or (
+                now_ts >= prev_reset_ts and weekly_rem_pct - new_ledger.get("last_official_weekly_pct", weekly_rem_pct) >= 20.0
             )
-            windows = []
-            if cycle_start_ts is not None:
-                start_anchor = cycle_start_ts if forward_week else now_ts
-                windows = [[start_anchor, None if is_active_account else now_ts]]
-            carry_capacity = forward_week and new_ledger.get("pricing_version") == PRICING_VERSION
-            carried_cap = float(new_ledger.get("auto_capacity_usd") or configured_cap_usd) if carry_capacity else configured_cap_usd
-            new_ledger = {
-                "cycle_reset_time": weekly_reset_str,
-                "cycle_start_ts": cycle_start_ts,
-                "tracking_windows": windows,
-                "calibration_offset_pct": 0.0,
-                "cal_anchor_official_rem": round(weekly_rem_pct, 4),
-                "cal_anchor_local_usd": 0.0,
-                "cal_anchor_ts": now_ts,
-                "cal_anchor_synced": False,
-                "pricing_version": PRICING_VERSION,
-                "auto_capacity_usd": round(carried_cap, 1),
-                "suggested_capacity_usd": new_ledger.get("suggested_capacity_usd") if carry_capacity else None,
-                "recent_official_rems": [round(weekly_rem_pct, 4)] if record_official_sample else [],
-                "last_official_weekly_pct": round(weekly_rem_pct, 4),
-                "last_update_ts": now_ts,
-            }
-        else:
-            if prev_reset_ts is None and weekly_reset_ts is not None and cycle_start_ts is not None:
-                new_ledger["cycle_reset_time"] = weekly_reset_str
-                new_ledger["cycle_start_ts"] = cycle_start_ts
-                if not new_ledger.get("tracking_windows"):
-                    new_ledger["tracking_windows"] = [[cycle_start_ts, None if is_active_account else now_ts]]
-            elif weekly_reset_str and weekly_reset_ts is not None:
-                new_ledger["cycle_reset_time"] = weekly_reset_str
-                new_ledger["cycle_start_ts"] = cycle_start_ts
-
-            if allow_mutate_windows and cycle_start_ts is not None:
-                tw = new_ledger.setdefault("tracking_windows", [])
-                if is_active_account:
-                    if not tw:
-                        tw.append([now_ts, None])
-                    elif tw[-1][1] is not None:
-                        tw.append([now_ts, None])
-                else:
-                    if tw and tw[-1][1] is None:
-                        tw[-1][1] = now_ts
-
-            if record_official_sample:
-                recent = list(new_ledger.get("recent_official_rems") or [])
-                recent.append(round(weekly_rem_pct, 4))
-                new_ledger["recent_official_rems"] = recent[-3:]
-            if quota_data_reliable:
-                new_ledger["last_official_weekly_pct"] = round(weekly_rem_pct, 4)
-            new_ledger["last_update_ts"] = now_ts
-
-    # Summarize local transcript_full.jsonl events strictly inside THIS account's active windows
-    local_stats = {
-        "cost_usd": 0.0,
-        "uncached_usd": 0.0,
-        "cache_usd": 0.0,
-        "requests": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "last_event_ts": 0.0,
-    }
-    settled_local_usd = 0.0
-    if transcript_ledger is not None and cycle_start_ts is not None:
-        clipped = _clip_windows_to_cycle(
-            new_ledger.get("tracking_windows") or [],
-            cycle_start_ts,
-            weekly_reset_ts,
-        )
-        local_stats = transcript_ledger.summarize(group_name=group_name, windows=clipped)
-        if member_count >= 2 and weekly_reset_ts is not None:
-            settled_windows = _clip_windows_to_cycle(
-                clipped, cycle_start_ts, min(weekly_reset_ts, now_ts - SETTLEMENT_LAG_SEC)
+        if prev_reset_ts is None or rolled_over:
+            from_cycle_start = (
+                weekly_reset_ts - prev_reset_ts > 5 * 86400 if prev_reset_ts is not None
+                else 100.0 - weekly_rem_pct < 0.5
             )
-            settled_local_usd = float(transcript_ledger.summarize(group_name=group_name, windows=settled_windows)["cost_usd"])
+            if rolled_over:
+                new_ledger.clear()
+            new_ledger.update(
+                started_mid_cycle=not from_cycle_start,
+                tracking_windows=[[cycle_start if from_cycle_start else now_ts, None]] if is_active_account else [],
+                calibration_offset_pct=0.0,
+            )
+        new_ledger.update(cycle_reset_time=weekly_reset_time, cycle_start_ts=cycle_start)
 
-    local_usd = float(local_stats["cost_usd"])
-    if is_new_ledger and isinstance(ledger, dict) and "pending_manual_anchor_pct" in ledger:
-        new_ledger["pending_manual_anchor_pct"] = ledger["pending_manual_anchor_pct"]
-    if quota_data_reliable and "pending_manual_anchor_pct" in new_ledger:
-        target = new_ledger.pop("pending_manual_anchor_pct")
-        new_ledger.update(manual_anchor_pct=target, manual_anchor_usd=round(local_usd, 4),
-                          manual_anchor_official_rem=weekly_rem_pct,
-                          others_confirmed_pct=round(max(0.0, official_used_pct - target), 4))
+    windows = new_ledger.get("tracking_windows") or []
+    cycle_start = new_ledger.get("cycle_start_ts")
+    if allow_mutate_windows and cycle_start is not None:
+        if is_active_account and (not windows or windows[-1][1] is not None):
+            windows.append([now_ts, None])
+        elif not is_active_account and windows and windows[-1][1] is None:
+            windows[-1][1] = now_ts
+        new_ledger["tracking_windows"] = windows
+
+    cycle_end = parse_iso_utc(str(new_ledger.get("cycle_reset_time") or ""))
+    clipped = _clip_windows_to_cycle(windows, cycle_start, cycle_end) if cycle_start is not None else []
+    stats = transcript_ledger.summarize(windows=clipped) if transcript_ledger is not None else {}
+    local_units = stats.get("units", 0.0)
+    if reliable:
+        new_ledger.update(last_official_weekly_pct=weekly_rem_pct, last_update_ts=now_ts)
+        if "pending_manual_anchor_pct" in new_ledger:
+            new_ledger.update(
+                manual_anchor_pct=new_ledger.pop("pending_manual_anchor_pct"), manual_anchor_units=local_units,
+                manual_anchor_official_rem=weekly_rem_pct, calibration_offset_pct=0.0,
+            )
     manual_pct = new_ledger.get("manual_anchor_pct")
-    manual_usd = new_ledger.get("manual_anchor_usd")
-    cal_offset = float(new_ledger.get("calibration_offset_pct", 0.0)) if manual_pct is None else 0.0
-
-    # Smoothed readings are for attribution and calibration, not official quota display.
-    recent_rems = new_ledger.get("recent_official_rems") or [weekly_rem_pct]
-    smoothed_official_rem = float(statistics.median(recent_rems))
-
-    # Effective weekly capacity ($)
-    auto_cap = float(new_ledger.get("auto_capacity_usd") or configured_cap_usd)
-    if capacity_mode == "manual":
-        effective_cap_usd = configured_cap_usd
-    else:
-        effective_cap_usd = max(10.0, auto_cap)
-
-    if is_active_account and member_count >= 2 and record_official_sample:
-        if not new_ledger.get("cal_anchor_synced") or "cal_anchor_ts" not in new_ledger:
-            # Re-sync anchor on first fresh official poll after schema migration
-            new_ledger["cal_anchor_local_usd"] = round(local_usd, 4)
-            new_ledger["cal_anchor_official_rem"] = round(weekly_rem_pct, 4)
-            new_ledger["cal_anchor_ts"] = now_ts
-            new_ledger["cal_anchor_synced"] = True
-        else:
-            anchor_rem = float(new_ledger.get("cal_anchor_official_rem", smoothed_official_rem))
-            anchor_usd = float(new_ledger.get("cal_anchor_local_usd", local_usd))
-            anchor_ts = float(new_ledger["cal_anchor_ts"])
-            d_usd = local_usd - anchor_usd
-            eff_now_rem = min(weekly_rem_pct, smoothed_official_rem)
-
-            # If official quota rebounded upward after an initial in-flight dip while spend is minimal,
-            # lift the anchor so future drops aren't underestimated.
-            idle_burn = d_usd < 0.5 and eff_now_rem < anchor_rem - 0.5
-            rebound = smoothed_official_rem > anchor_rem and d_usd < 3.0
-            if idle_burn or rebound:
-                anchor_rem = eff_now_rem if idle_burn else smoothed_official_rem
-                if idle_burn:
-                    new_ledger["suggested_capacity_usd"] = None
-                anchor_usd = local_usd
-                anchor_ts = now_ts
-                new_ledger["cal_anchor_official_rem"] = round(anchor_rem, 4)
-                new_ledger["cal_anchor_local_usd"] = round(anchor_usd, 4)
-                new_ledger["cal_anchor_ts"] = anchor_ts
-
-            # Use min(live, median) so a real drop is seen immediately (no 1-poll median lag),
-            # while upward stale-shard bounces are still smoothed out.
-            d_official_pct = max(0.0, anchor_rem - eff_now_rem)
-            d_settled_usd = max(0.0, settled_local_usd - anchor_usd)
-
-            # Proven physical conservation lower bound (valid even with 6 concurrent family members!):
-            if len(recent_rems) >= 2 and now_ts - anchor_ts >= SETTLEMENT_LAG_SEC and (
-                (d_settled_usd >= 6.0 and d_official_pct >= 0.5) or d_settled_usd >= 16.0
-            ):
-                lower_bound_cap = d_settled_usd / ((d_official_pct + SHARD_TOLERANCE_PCT) / 100.0)
-                lower_bound_cap = max(80.0, min(1200.0, lower_bound_cap))
-                if capacity_mode == "auto" and lower_bound_cap > effective_cap_usd:
-                    effective_cap_usd = round(lower_bound_cap, 1)
-                    new_ledger["auto_capacity_usd"] = effective_cap_usd
-                    new_ledger["pricing_version"] = PRICING_VERSION
-
-            if d_settled_usd >= 8.0 and d_official_pct >= 2.0:
-                implied_mid = d_settled_usd / (d_official_pct / 100.0)
-                new_ledger["suggested_capacity_usd"] = round(implied_mid, 1) if implied_mid >= 150.0 else None
-
-    my_pending_pct = 0.0
+    manual_units = new_ledger.get("manual_anchor_units")
+    remaining = weekly_rem_pct if weekly_rem_pct is not None else new_ledger.get("last_official_weekly_pct", 100.0)
     if member_count == 1:
-        if manual_pct is not None:
-            anchor_rem = new_ledger.get("manual_anchor_official_rem", weekly_rem_pct)
-            my_used_eff = max(0.0, manual_pct + anchor_rem - weekly_rem_pct)
-        else:
-            my_used_eff = max(0.0, official_used_pct + cal_offset)
-        others_used_eff = 0.0
+        anchor_rem = new_ledger.get("manual_anchor_official_rem")
+        my_used_pct = max(0.0, manual_pct + anchor_rem - remaining) if manual_pct is not None and anchor_rem is not None else max(0.0, 100.0 - remaining)
+    elif manual_pct is not None and manual_units is not None:
+        my_used_pct = max(0.0, manual_pct + max(0.0, local_units - manual_units) / weekly_budget_units * 100.0)
     else:
-        if manual_pct is not None and manual_usd is not None:
-            my_used_eff = max(0.0, manual_pct + max(0.0, local_usd - manual_usd) / effective_cap_usd * 100.0)
-            my_settled_pct = max(0.0, manual_pct + max(0.0, settled_local_usd - manual_usd) / effective_cap_usd * 100.0)
-        else:
-            my_used_eff = max(0.0, local_usd / effective_cap_usd * 100.0 + cal_offset)
-            my_settled_pct = max(0.0, settled_local_usd / effective_cap_usd * 100.0 + cal_offset)
-        my_pending_pct = max(0.0, my_used_eff - my_settled_pct)
-        smoothed_official_used = max(0.0, 100.0 - smoothed_official_rem)
-        confirmed = float(new_ledger.get("others_confirmed_pct", 0.0))
-        if 0.0 < confirmed - max(smoothed_official_used, official_used_pct) <= SHARD_TOLERANCE_PCT:
-            smoothed_official_used = confirmed
-        raw_others_pct = max(0.0, smoothed_official_used - my_settled_pct)
-        official_ceiling = max(smoothed_official_used, official_used_pct)
-        if record_official_sample or "others_confirmed_pct" not in new_ledger:
-            confirmed = round(min(official_ceiling, max(confirmed, raw_others_pct)), 4)
-            new_ledger["others_confirmed_pct"] = confirmed
-        others_used_eff = min(official_ceiling, max(confirmed, raw_others_pct))
+        my_used_pct = max(0.0, local_units / weekly_budget_units * 100.0 + float(new_ledger.get("calibration_offset_pct", 0.0)))
 
-    personal_nominal_rem_pct = max(0.0, personal_cap_pct - my_used_eff)
-
-    sec_to_weekly_reset = (weekly_reset_ts - now_ts) if weekly_reset_ts is not None else None
-    sec_to_5h_reset = (five_h_reset_ts - now_ts) if five_h_reset_ts is not None else None
-
-    sprint_window_sec = sprint_hours * 3600.0
-    is_sprint = (
-        sprint_window_sec > 0
-        and sec_to_weekly_reset is not None
-        and 0 < sec_to_weekly_reset <= sprint_window_sec
-    )
-
-    normal_avail_account_pct = min(personal_nominal_rem_pct, weekly_rem_pct)
-    normal_local_pct = max(
-        0.0, min(100.0, (normal_avail_account_pct / max(0.01, personal_cap_pct)) * 100.0)
-    )
-
-    if is_sprint:
-        effective_avail_account_pct = weekly_rem_pct
-        local_available_pct = max(0.0, min(100.0, weekly_rem_pct))
-    else:
-        effective_avail_account_pct = normal_avail_account_pct
-        local_available_pct = normal_local_pct
-
-    if not quota_data_reliable:
+    personal_nominal_rem_pct = max(0.0, personal_cap_pct - my_used_pct)
+    normal_avail = min(personal_nominal_rem_pct, remaining)
+    normal_local_pct = max(0.0, min(100.0, normal_avail / max(0.01, personal_cap_pct) * 100.0))
+    sec_to_weekly_reset = weekly_reset_ts - now_ts if weekly_reset_ts is not None else None
+    is_sprint = reliable and sprint_window_sec > 0 and sec_to_weekly_reset is not None and 0 < sec_to_weekly_reset <= sprint_window_sec
+    effective_avail = remaining if is_sprint else normal_avail
+    local_available_pct = max(0.0, min(100.0, remaining)) if is_sprint else normal_local_pct
+    if not reliable:
         status = "stale"
-    elif weekly_rem_pct <= 0.01:
+    elif remaining <= 0.01:
         status = "account_exhausted"
     elif is_sprint:
         status = "sprint"
-    elif effective_avail_account_pct <= 0.01:
+    elif effective_avail <= 0.01:
         status = "exhausted"
     elif local_available_pct <= warn_threshold_pct:
         status = "warning"
     else:
         status = "normal"
 
-    sec_until_sprint: float | None = None
-    if not is_sprint and sprint_window_sec > 0 and sec_to_weekly_reset is not None:
-        diff = sec_to_weekly_reset - sprint_window_sec
-        if diff > 0:
-            sec_until_sprint = diff
-
+    sprint_starts_in = None
+    if reliable and sprint_window_sec > 0 and sec_to_weekly_reset is not None and sec_to_weekly_reset > sprint_window_sec:
+        sprint_starts_in = format_duration_cn(sec_to_weekly_reset - sprint_window_sec)
     metrics = {
-        "group_name": group_name,
+        "group_name": GEMINI_GROUP,
         "status": status,
         "is_sprint": is_sprint,
         "is_paused_cached": not is_active_account,
         "started_mid_cycle": bool(new_ledger.get("started_mid_cycle", False)),
-        "local_available_pct": round(local_available_pct, 2),
-        "normal_local_pct": round(normal_local_pct, 2),
-        "effective_avail_account_pct": round(effective_avail_account_pct, 3),
-        "personal_cap_pct": round(personal_cap_pct, 3),
-        "my_used_pct": round(my_used_eff, 3),
-        "my_pending_pct": round(my_pending_pct, 3),
-        "others_used_pct": round(others_used_eff, 3),
-        "quota_data_reliable": quota_data_reliable,
-        "weekly_remaining_pct": round(weekly_rem_pct, 3),
-        "five_h_remaining_pct": round(five_h_rem_pct, 3) if five_h_rem_pct is not None else None,
-        "weekly_reset_time": weekly_reset_str,
+        "local_available_pct": local_available_pct,
+        "normal_local_pct": normal_local_pct,
+        "effective_avail_account_pct": effective_avail,
+        "personal_cap_pct": personal_cap_pct,
+        "my_used_pct": my_used_pct,
+        "quota_data_reliable": reliable,
+        "snapshot_age_sec": max(0.0, now_ts - snapshot_fetched_ts) if snapshot_fetched_ts > 0 else None,
+        "weekly_remaining_pct": weekly_rem_pct,
+        "five_h_remaining_pct": five_h_rem_pct,
+        "weekly_reset_time": weekly_reset_time,
         "weekly_reset_countdown": format_duration_cn(sec_to_weekly_reset),
-        "sprint_starts_in": format_duration_cn(sec_until_sprint) if sec_until_sprint else None,
-        "five_h_reset_countdown": format_duration_cn(sec_to_5h_reset) if five_h_b else "",
-        "local_cost_usd": round(local_usd, 3),
-        "local_uncached_usd": round(float(local_stats["uncached_usd"]), 3),
-        "local_cache_usd": round(float(local_stats["cache_usd"]), 3),
-        "local_requests": int(local_stats["requests"]),
-        "capacity_mode": capacity_mode,
-        "effective_capacity_usd": round(effective_cap_usd, 1),
-        "weekly_capacity_usd": round(configured_cap_usd, 1),
-        "suggested_capacity_usd": new_ledger.get("suggested_capacity_usd"),
+        "sprint_starts_in": sprint_starts_in,
+        "five_h_reset_countdown": format_duration_cn(five_h_reset_ts - now_ts if five_h_reset_ts is not None else None) if five_h else "",
+        "local_units": local_units,
+        "local_uncached_units": stats.get("uncached_units", 0.0),
+        "local_cache_units": stats.get("cache_units", 0.0),
+        "local_requests": stats.get("requests", 0),
+        "checkpoint_requests": stats.get("checkpoint_requests", 0),
+        "checkpoint_units": stats.get("checkpoint_units", 0.0),
+        "step_collisions": stats.get("step_collisions", 0),
+        "ignored_requests": stats.get("ignored_requests", 0),
+        "weekly_budget_units": weekly_budget_units,
     }
     return new_ledger, metrics, rolled_over
+
+
+evaluate_group_dual_source = evaluate_gemini_quota
 
 
 class QuotaEngine:
@@ -698,15 +472,13 @@ class QuotaEngine:
         if polled_acct.get("provider_type", "agy_default") != "agy_default":
             return polled_acct
 
-        new_key = _extract_primary_reset_key(polled_acct, snap_dict)
-        if not new_key:
-            return polled_acct
+        weekly = _bucket(_gemini_snapshot_group(snap_dict), "weekly")
+        new_key = str(weekly.get("reset_time") or "") if weekly else ""
         new_ts = parse_iso_utc(new_key)
-        if new_ts is None:
+        if new_ts is None or now_ts - new_ts > 300:
             return polled_acct
 
-        pref = polled_acct.get("primary_group", "Gemini Models")
-        cur_led = (polled_acct.get("ledgers") or {}).get(pref) or {}
+        cur_led = (polled_acct.get("ledgers") or {}).get(GEMINI_GROUP) or {}
         old_key = str(cur_led.get("cycle_reset_time") or "")
         old_ts = parse_iso_utc(old_key)
 
@@ -720,7 +492,7 @@ class QuotaEngine:
                 continue
             if other.get("provider_type", "agy_default") != "agy_default":
                 continue
-            o_led = (other.get("ledgers") or {}).get(other.get("primary_group", "Gemini Models")) or {}
+            o_led = (other.get("ledgers") or {}).get(GEMINI_GROUP) or {}
             o_ts = parse_iso_utc(str(o_led.get("cycle_reset_time") or ""))
             if o_ts is not None and abs(o_ts - new_ts) <= 300:
                 # Freeze old card & seamlessly resume matched card!
@@ -762,34 +534,13 @@ class QuotaEngine:
                     self.diagnostics.info("engine", "Restored cached account ledger", account_id=polled_acct["id"], reset_time=new_key)
                     self.diagnostics.record_usage("switch", kind="cache_restore", account_id=polled_acct["id"], old_reset=old_key, new_reset=new_key)
             else:
-                # Brand-new account switched into mid-session: seed tracking_windows at now_ts
-                # so earlier transcript_full.jsonl entries from the previous account NEVER leak in!
-                fresh_ledgers: dict[str, Any] = {}
-                configured_cap = max(10.0, float(polled_acct.get("weekly_capacity_usd", 480.0)))
-                for g in snap_dict.get("groups") or []:
-                    gname = str(g.get("name", ""))
-                    wb = next((b for b in (g.get("buckets") or []) if b.get("window") == "weekly"), None)
-                    w_rem = float(wb["remaining_pct"]) if wb else 100.0
-                    w_rst = str(wb.get("reset_time", "")) if wb else ""
-                    w_ts = parse_iso_utc(w_rst)
-                    c_start = (w_ts - WEEK_SECONDS) if w_ts is not None else None
-                    fresh_ledgers[gname] = {
-                        "cycle_reset_time": w_rst,
-                        "cycle_start_ts": c_start,
-                        "tracking_windows": [[now_ts, None]] if c_start is not None else [],
-                        "calibration_offset_pct": 0.0,
-                        "cal_anchor_official_rem": round(w_rem, 4),
-                        "cal_anchor_local_usd": 0.0,
-                        "cal_anchor_ts": now_ts,
-                        "cal_anchor_synced": False,
-                        "pricing_version": PRICING_VERSION,
-                        "auto_capacity_usd": round(configured_cap, 1),
-                        "suggested_capacity_usd": None,
-                        "recent_official_rems": [],
-                        "last_official_weekly_pct": round(w_rem, 4),
-                        "last_update_ts": now_ts,
-                    }
-                polled_acct["ledgers"] = fresh_ledgers
+                polled_acct["ledgers"] = {GEMINI_GROUP: {
+                    "cycle_reset_time": new_key,
+                    "cycle_start_ts": new_ts - WEEK_SECONDS,
+                    "started_mid_cycle": True,
+                    "tracking_windows": [[now_ts, None]],
+                    "calibration_offset_pct": 0.0,
+                }}
                 self._switch_hint = "检测到切换至新账号，已缓存旧账号记录并为新账号独立起算。"
                 if self.diagnostics is not None:
                     self.diagnostics.info("engine", "Cached old account and started fresh ledger", account_id=polled_acct["id"], reset_time=new_key)
@@ -889,101 +640,45 @@ class QuotaEngine:
                         continue
 
                     snap_dict = snap.to_dict()
+                    filter_gemini_snapshot(snap_dict)
                     # May auto-switch to another matched card OR restore cached ledger on single card!
                     target_acct = acct
                     if not (target_account_id and acct["id"] != mutable_cfg.get("active_account_id")
                             and acct.get("provider_type", "agy_default") == "agy_default"):
                         target_acct = self._handle_detected_account_switch(mutable_cfg, acct, snap_dict, now_ts)
-                    prev_snap = target_acct.get("last_snapshot") or {}
-                    fresh_sample = not (
-                        snap.source == prev_snap.get("source") == "snapshot_file"
-                        and snap.fetched_ts == prev_snap.get("fetched_ts")
-                    )
                     target_acct["last_poll_ts"] = now_ts
                     target_acct["consecutive_errors"] = 0
                     target_acct["last_error"] = ""
                     target_acct["last_snapshot"] = snap_dict
 
+                    group = _gemini_snapshot_group(snap_dict)
                     ledgers = target_acct.setdefault("ledgers", {})
-                    group_metrics: list[dict[str, Any]] = []
-                    tl = self._get_transcript_for_account(target_acct)
-                    is_acct_active = (
-                        target_acct["id"] == mutable_cfg.get("active_account_id")
-                        or target_acct.get("provider_type") == "agy_profile"
+                    new_ledger, primary, rolled_over = evaluate_gemini_quota(
+                        account=target_acct,
+                        group_dict=group,
+                        ledger=ledgers.get(GEMINI_GROUP),
+                        transcript_ledger=self._get_transcript_for_account(target_acct),
+                        is_active_account=(target_acct["id"] == mutable_cfg.get("active_account_id")
+                                           or target_acct.get("provider_type") == "agy_profile"),
+                        now_ts=now_ts,
                     )
-
-                    for g in snap_dict.get("groups") or []:
-                        gname = g.get("name", "")
-                        prev_led = ledgers.get(gname)
-                        prev_auto_cap = float(prev_led.get("auto_capacity_usd", 0.0)) if isinstance(prev_led, dict) else 0.0
-                        new_ledger, metrics, rolled_over = evaluate_group_dual_source(
-                            account=target_acct,
-                            group_dict=g,
-                            ledger=prev_led,
-                            transcript_ledger=tl,
-                            is_active_account=is_acct_active,
-                            now_ts=now_ts,
-                            allow_mutate_windows=True,
-                            record_official_sample=fresh_sample,
-                        )
-                        ledgers[gname] = new_ledger
-                        group_metrics.append(metrics)
-                        if rolled_over:
-                            diag_events.append(
-                                (
-                                    "rollover",
-                                    {
-                                        "account_id": target_acct["id"],
-                                        "group": gname,
-                                        "reset_time": metrics.get("weekly_reset_time", ""),
-                                        "weekly_rem_pct": metrics.get("weekly_remaining_pct"),
-                                    },
-                                )
-                            )
-                        new_auto_cap = float(new_ledger.get("auto_capacity_usd", 0.0))
-                        if prev_auto_cap > 0 and new_auto_cap > prev_auto_cap + 0.5:
-                            diag_events.append(
-                                (
-                                    "calibrate",
-                                    {
-                                        "account_id": target_acct["id"],
-                                        "group": gname,
-                                        "prev_cap_usd": prev_auto_cap,
-                                        "new_cap_usd": new_auto_cap,
-                                        "weekly_rem_pct": metrics.get("weekly_remaining_pct"),
-                                        "local_cost_usd": metrics.get("local_cost_usd"),
-                                    },
-                                )
-                            )
-
-                    primary = self._pick_primary_metric(target_acct, group_metrics)
-                    if primary is not None:
-                        pending_alerts.append((copy.deepcopy(target_acct), copy.deepcopy(primary)))
-                        diag_events.append(
-                            (
-                                "poll",
-                                {
-                                    "account_id": target_acct["id"],
-                                    "group": primary.get("group_name"),
-                                    "weekly_rem_pct": primary.get("weekly_remaining_pct"),
-                                    "five_h_rem_pct": primary.get("five_h_remaining_pct"),
-                                    "my_used_pct": primary.get("my_used_pct"),
-                                    "others_used_pct": primary.get("others_used_pct"),
-                                    "local_avail_pct": primary.get("local_available_pct"),
-                                    "local_cost_usd": primary.get("local_cost_usd"),
-                                    "local_uncached_usd": primary.get("local_uncached_usd"),
-                                    "local_cache_usd": primary.get("local_cache_usd"),
-                                    "local_requests": primary.get("local_requests"),
-                                    "effective_cap_usd": primary.get("effective_capacity_usd"),
-                                    "suggested_cap_usd": primary.get("suggested_capacity_usd"),
-                                    "capacity_mode": primary.get("capacity_mode"),
-                                    "status": primary.get("status"),
-                                    "is_sprint": primary.get("is_sprint"),
-                                    "member_count": target_acct.get("member_count"),
-                                    "reserve_buffer_pct": target_acct.get("reserve_buffer_pct"),
-                                },
-                            )
-                        )
+                    if new_ledger:
+                        ledgers[GEMINI_GROUP] = new_ledger
+                    if rolled_over:
+                        diag_events.append(("rollover", {
+                            "account_id": target_acct["id"],
+                            "group": GEMINI_GROUP,
+                            "reset_time": primary["weekly_reset_time"],
+                            "weekly_rem_pct": primary["weekly_remaining_pct"],
+                        }))
+                    pending_alerts.append((copy.deepcopy(target_acct), primary))
+                    diag_events.append(("poll", {
+                        "account_id": target_acct["id"],
+                        "group": GEMINI_GROUP,
+                        "quota_metrics": primary,
+                        "member_count": target_acct.get("member_count"),
+                        "reserve_buffer_pct": target_acct.get("reserve_buffer_pct"),
+                    }))
 
             self.store.update_config(_apply_updates)
             self._recompute_from_cache()
@@ -993,8 +688,6 @@ class QuotaEngine:
                     self.diagnostics.record_usage(ev_type, **payload)
                     if ev_type == "poll_error":
                         self.diagnostics.error("poll", str(payload.get("error", "")), account_id=payload.get("account_id"), consecutive=payload.get("consecutive_errors"))
-                    elif ev_type == "calibrate":
-                        self.diagnostics.info("calibrate", "Auto-calibrated weekly capacity lower bound", **payload)
                     elif ev_type == "rollover":
                         self.diagnostics.info("engine", "Weekly cycle rollover detected", **payload)
 
@@ -1025,51 +718,25 @@ class QuotaEngine:
             self.diagnostics.record_usage("switch", kind="manual", to_id=new_account_id)
         return self.recompute_and_notify()
 
-    @staticmethod
-    def _pick_primary_metric(
-        acct: dict[str, Any],
-        group_metrics: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        if not group_metrics:
-            return None
-        preferred = acct.get("primary_group", "Gemini Models")
-        for m in group_metrics:
-            if m.get("group_name") == preferred:
-                return m
-        return group_metrics[0]
-
     def _recompute_from_cache(self) -> None:
         cfg = self.store.get_config()
         now_ts = time.time()
         active_id = cfg.get("active_account_id")
-
+        computed: dict[str, dict[str, Any]] = {}
         for acct in cfg.get("accounts") or []:
             aid = acct["id"]
-            snap = acct.get("last_snapshot")
-            if not isinstance(snap, dict):
-                self._computed[aid] = {"groups": [], "primary": None}
-                continue
-            ledgers = acct.get("ledgers") or {}
-            tl = self._get_transcript_for_account(acct)
-            is_acct_active = (aid == active_id) or (acct.get("provider_type") == "agy_profile")
-            group_metrics: list[dict[str, Any]] = []
-            for g in snap.get("groups") or []:
-                gname = g.get("name", "")
-                _, metrics, _ = evaluate_group_dual_source(
-                    account=acct,
-                    group_dict=g,
-                    ledger=ledgers.get(gname),
-                    transcript_ledger=tl,
-                    is_active_account=is_acct_active,
-                    now_ts=now_ts,
-                    allow_mutate_windows=False,
-                    record_official_sample=False,
-                )
-                group_metrics.append(metrics)
-            self._computed[aid] = {
-                "groups": group_metrics,
-                "primary": self._pick_primary_metric(acct, group_metrics),
-            }
+            group = _gemini_snapshot_group(acct.get("last_snapshot") or {})
+            _, metrics, _ = evaluate_gemini_quota(
+                account=acct,
+                group_dict=group,
+                ledger=(acct.get("ledgers") or {}).get(GEMINI_GROUP),
+                transcript_ledger=self._get_transcript_for_account(acct),
+                is_active_account=(aid == active_id or acct.get("provider_type") == "agy_profile"),
+                now_ts=now_ts,
+                allow_mutate_windows=False,
+            )
+            computed[aid] = {"groups": [metrics] if group else [], "primary": metrics}
+        self._computed = computed
 
     def recompute_and_notify(self) -> dict[str, Any]:
         self.default_transcript.scan_incremental(min_interval_sec=0.5)
@@ -1083,6 +750,8 @@ class QuotaEngine:
         return state
 
     def calibrate_usage(self, account_id: str, group_name: str, target_my_used_pct: float) -> dict[str, Any]:
+        if group_name != GEMINI_GROUP:
+            raise ValueError("Only Gemini usage can be calibrated")
         target = max(0.0, min(100.0, float(target_my_used_pct)))
         self.default_transcript.scan_incremental()
         now_ts = time.time()
@@ -1092,7 +761,7 @@ class QuotaEngine:
                 if acct["id"] != account_id:
                     continue
                 led = acct.setdefault("ledgers", {}).setdefault(group_name, {})
-                if "tracking_windows" not in led:
+                if "last_official_weekly_pct" not in led or "tracking_windows" not in led:
                     led["pending_manual_anchor_pct"] = round(target, 4)
                     break
                 tl = self._get_transcript_for_account(acct)
@@ -1101,12 +770,10 @@ class QuotaEngine:
                 cycle_start = led.get("cycle_start_ts") or (now_ts - WEEK_SECONDS)
                 cycle_end = parse_iso_utc(str(led.get("cycle_reset_time", "")))
                 clipped = _clip_windows_to_cycle(led["tracking_windows"], cycle_start, cycle_end)
-                cur_usd = tl.summarize(group_name=group_name, windows=clipped)["cost_usd"] if tl else 0.0
-                last_rem = float(led.get("last_official_weekly_pct", 100.0))
-                led.update(manual_anchor_pct=round(target, 4), manual_anchor_usd=round(cur_usd, 4),
-                           manual_anchor_official_rem=last_rem, calibration_offset_pct=0.0,
-                           others_confirmed_pct=round(max(0.0, 100.0 - last_rem - target), 4),
-                           recent_official_rems=[last_rem])
+                local_units = tl.summarize(windows=clipped)["units"] if tl else 0.0
+                led.update(manual_anchor_pct=round(target, 4), manual_anchor_units=local_units,
+                           manual_anchor_official_rem=led["last_official_weekly_pct"], calibration_offset_pct=0.0)
+                led.pop("pending_manual_anchor_pct", None)
                 break
 
         self.store.update_config(_upd)
@@ -1115,34 +782,35 @@ class QuotaEngine:
             self.diagnostics.record_usage("manual_cal", account_id=account_id, group=group_name, target_pct=target)
         return self.recompute_and_notify()
 
-    def reset_local_ledger(self, account_id: str, group_name: str | None = None) -> dict[str, Any]:
+    def reset_local_ledger(self, account_id: str, group_name: str = GEMINI_GROUP) -> dict[str, Any]:
+        if group_name != GEMINI_GROUP:
+            raise ValueError("Only Gemini usage can be reset")
         now_ts = time.time()
 
         def _upd(cfg: dict[str, Any]) -> None:
             for acct in cfg.get("accounts") or []:
                 if acct["id"] != account_id:
                     continue
-                ledgers = acct.setdefault("ledgers", {})
-                targets = [group_name] if group_name else list(ledgers.keys())
-                for g in targets:
-                    if g in ledgers and isinstance(ledgers[g], dict):
-                        led = ledgers[g]
-                        if "tracking_windows" not in led:
-                            ledgers.pop(g)
-                            continue
+                ledgers = acct.get("ledgers") or {}
+                ledger = ledgers.get(GEMINI_GROUP)
+                if ledger is not None:
+                    if "tracking_windows" not in ledger:
+                        ledgers.pop(GEMINI_GROUP)
+                    else:
                         tracking = (account_id == cfg.get("active_account_id")
                                     or acct.get("provider_type") == "agy_profile")
-                        led["tracking_windows"] = [[now_ts, None]] if tracking else []
-                        for key in ("manual_anchor_pct", "manual_anchor_usd", "manual_anchor_official_rem",
-                                    "others_confirmed_pct", "pending_manual_anchor_pct"):
-                            led.pop(key, None)
-                        led.update(calibration_offset_pct=0.0, cal_anchor_synced=False, suggested_capacity_usd=None)
+                        ledger["tracking_windows"] = [[now_ts, None]] if tracking else []
+                        ledger["started_mid_cycle"] = True
+                        ledger["calibration_offset_pct"] = 0.0
+                        for key in ("manual_anchor_pct", "manual_anchor_units", "manual_anchor_official_rem",
+                                    "pending_manual_anchor_pct"):
+                            ledger.pop(key, None)
                 break
 
         self.store.update_config(_upd)
         if self.diagnostics is not None:
-            self.diagnostics.info("calibrate", "Reset local ledger", account_id=account_id, group=group_name or "all")
-            self.diagnostics.record_usage("reset_ledger", account_id=account_id, group=group_name or "all")
+            self.diagnostics.info("calibrate", "Reset local ledger", account_id=account_id, group=GEMINI_GROUP)
+            self.diagnostics.record_usage("reset_ledger", account_id=account_id, group=GEMINI_GROUP)
         return self.recompute_and_notify()
 
     def get_dashboard_state(self) -> dict[str, Any]:
@@ -1169,9 +837,7 @@ class QuotaEngine:
                     "reserve_buffer_pct": acct.get("reserve_buffer_pct", 5.0),
                     "sprint_hours": acct.get("sprint_hours", 48.0),
                     "warn_threshold_pct": acct.get("warn_threshold_pct", 20.0),
-                    "capacity_mode": acct.get("capacity_mode", "auto"),
-                    "weekly_capacity_usd": acct.get("weekly_capacity_usd", 480.0),
-                    "primary_group": acct.get("primary_group", "Gemini Models"),
+                    "weekly_budget_units": acct.get("weekly_budget_units", DEFAULT_GEMINI_WEEKLY_BUDGET),
                     "enforcement_mode": acct.get("enforcement_mode", "interrupt"),
                     "cached_cycles_count": len(acct.get("cycle_cache") or {}),
                     "last_error": acct.get("last_error", ""),
